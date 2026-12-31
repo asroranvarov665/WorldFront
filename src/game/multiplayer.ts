@@ -5,6 +5,8 @@ export interface RoomPlayerInfo {
   name: string;
   iso: string;
   color: string;
+  avatarId?: string;
+  avatarPhoto?: string;
   connected: boolean;
 }
 
@@ -41,6 +43,13 @@ export interface MultiplayerCallbacks {
   onRoomState?: (room: RoomState | null, selfId: string) => void;
   onRoomStarted?: (room: RoomState, selfId: string) => void;
   onAction?: (event: RoomActionEvent) => void;
+  onVoiceSignal?: (signal: {
+    type: 'rtc:offer' | 'rtc:answer' | 'rtc:ice';
+    fromPlayerId: string;
+    sdp?: RTCSessionDescriptionInit;
+    candidate?: RTCIceCandidateInit;
+  }) => void;
+  onSpeaking?: (playerId: string, speaking: boolean) => void;
   onError?: (message: string) => void;
 }
 
@@ -189,6 +198,19 @@ export class MultiplayerClient {
       });
       return;
     }
+    if (type === 'rtc:speaking') {
+      this.cb.onSpeaking?.(String(data.playerId || ''), Boolean(data.speaking));
+      return;
+    }
+    if (type === 'rtc:offer' || type === 'rtc:answer' || type === 'rtc:ice') {
+      this.cb.onVoiceSignal?.({
+        type,
+        fromPlayerId: String(data.fromPlayerId || ''),
+        sdp: data.sdp as RTCSessionDescriptionInit | undefined,
+        candidate: data.candidate as RTCIceCandidateInit | undefined,
+      });
+      return;
+    }
     if (type === 'room:error') {
       this.cb.onError?.(String(data.message || 'Room error'));
     }
@@ -210,17 +232,38 @@ export class MultiplayerClient {
     }
   }
 
-  createRoom(opts: { name: string; iso: string; mapId: MapPresetId; difficulty: Difficulty; color: string }) {
+  createRoom(opts: {
+    name: string;
+    iso: string;
+    mapId: MapPresetId;
+    difficulty: Difficulty;
+    color: string;
+    avatarId?: string;
+    avatarPhoto?: string;
+  }) {
     this.send({ type: 'room:create', ...opts });
   }
 
-  joinRoom(opts: { code: string; name: string; iso: string; color: string }) {
+  joinRoom(opts: {
+    code: string;
+    name: string;
+    iso: string;
+    color: string;
+    avatarId?: string;
+    avatarPhoto?: string;
+  }) {
     const code = opts.code.toUpperCase().trim();
     const token = this.getToken(code);
     this.send({ type: 'room:join', ...opts, code, token });
   }
 
-  updateProfile(opts: { name?: string; iso?: string; color?: string }) {
+  updateProfile(opts: {
+    name?: string;
+    iso?: string;
+    color?: string;
+    avatarId?: string;
+    avatarPhoto?: string;
+  }) {
     if (!this.currentRoom) return;
     this.send({ type: 'room:update_profile', ...opts });
   }
@@ -248,5 +291,19 @@ export class MultiplayerClient {
   sendAction(action: GameSyncAction) {
     if (!this.currentRoom) return;
     this.send({ type: 'room:action', action });
+  }
+
+  sendVoiceSignal(
+    type: 'rtc:offer' | 'rtc:answer' | 'rtc:ice',
+    targetPlayerId: string,
+    payload: { sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit }
+  ) {
+    if (!this.currentRoom) return;
+    this.send({ type, targetPlayerId, ...payload });
+  }
+
+  sendSpeaking(speaking: boolean) {
+    if (!this.currentRoom) return;
+    this.send({ type: 'rtc:speaking', speaking });
   }
 }

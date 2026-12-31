@@ -40,6 +40,7 @@ import { Leaderboard } from './components/Leaderboard';
 import { NationInspector } from './components/NationInspector';
 import { NewsFeed } from './components/NewsFeed';
 import { ReplayModal } from './components/ReplayModal';
+import { RoomVoiceBar } from './components/RoomVoiceBar';
 import { CoalitionPanel, TechPanel } from './components/TechCoalitionModals';
 import { TitleOverlay } from './components/TitleOverlay';
 import { sound } from './game/audio';
@@ -58,6 +59,7 @@ import {
   telegramHaptic,
   verifyTelegramAuth,
 } from './game/telegram';
+import { VoiceChatManager } from './game/voiceChat';
 import {
   BUILDING_DEFS,
   CustomFlagConfig,
@@ -99,9 +101,14 @@ export default function App() {
     mode: 'unconfigured',
     players: 0,
   });
+  const [micOn, setMicOn] = useState(false);
+  const [micError, setMicError] = useState<string | null>(null);
+  const [speakingIds, setSpeakingIds] = useState<Set<string>>(() => new Set());
+  const [mutedPeerIds, setMutedPeerIds] = useState<Set<string>>(() => new Set());
 
   const engineRef = useRef<GameEngine | null>(null);
   const mpRef = useRef<MultiplayerClient | null>(null);
+  const voiceRef = useRef<VoiceChatManager | null>(null);
   const scoreSentRef = useRef(false);
 
   if (!engineRef.current) {
@@ -157,6 +164,28 @@ export default function App() {
   }, [hud, tgLaunch.initData]);
 
   useEffect(() => {
+    const voice = new VoiceChatManager({
+      sendSignal: (type, targetPlayerId, payload) => {
+        mpRef.current?.sendVoiceSignal(type, targetPlayerId, payload);
+      },
+      sendSpeaking: (speaking) => {
+        mpRef.current?.sendSpeaking(speaking);
+      },
+      onSpeakingChange: (playerId, speaking) => {
+        setSpeakingIds((prev) => {
+          const next = new Set(prev);
+          if (speaking) next.add(playerId);
+          else next.delete(playerId);
+          return next;
+        });
+      },
+      onMicStateChange: (enabled, err) => {
+        setMicOn(enabled);
+        setMicError(err || null);
+      },
+    });
+    voiceRef.current = voice;
+
     const mp = new MultiplayerClient({
       onRoomState: (nextRoom, id) => {
         setRoom(nextRoom);
@@ -165,6 +194,7 @@ export default function App() {
         if (nextRoom) {
           setMapId(nextRoom.mapId);
           engine.switchMapPreview(nextRoom.mapId, nextRoom.players.find((p) => p.id === id)?.iso || '860');
+          void voice.syncPeers(id, nextRoom.players.map((p) => p.id));
           try {
             const url = new URL(window.location.href);
             url.searchParams.set('room', nextRoom.code);
@@ -172,6 +202,10 @@ export default function App() {
           } catch {
             // ignore history errors
           }
+        } else {
+          voice.dispose();
+          setSpeakingIds(new Set());
+          setMutedPeerIds(new Set());
         }
       },
       onRoomStarted: (startedRoom, id) => {
@@ -182,6 +216,7 @@ export default function App() {
         engine.setMultiplayerRoster(remoteIsos);
         engine.onLocalAction = (action) => mp.sendAction(action);
         setMapId(startedRoom.mapId);
+        void voice.syncPeers(id, startedRoom.players.map((p) => p.id));
         engine.startFromTitle(
           me?.iso || '860',
           startedRoom.difficulty,
@@ -192,6 +227,17 @@ export default function App() {
       onAction: (evt) => {
         engine.applyRemoteAction(evt.fromIso, evt.action);
       },
+      onVoiceSignal: (signal) => {
+        void voice.handleSignal(signal);
+      },
+      onSpeaking: (playerId, speaking) => {
+        setSpeakingIds((prev) => {
+          const next = new Set(prev);
+          if (speaking) next.add(playerId);
+          else next.delete(playerId);
+          return next;
+        });
+      },
       onError: (msg) => {
         setWsError(msg);
       },
@@ -200,6 +246,7 @@ export default function App() {
 
     return () => {
       engine.onLocalAction = null;
+      voice.dispose();
       mp.disconnect();
     };
   }, [engine, initialPrefs.playerName]);
@@ -335,25 +382,50 @@ export default function App() {
           onChangeLang={handleToggleLang}
           onChangeMap={handleChangeMap}
           onStart={handleStart}
-          onCreateRoom={(iso, diff, name, nextMap, color) => {
+          onCreateRoom={(iso, diff, name, nextMap, color, avatarId, avatarPhoto) => {
             setWsError(null);
-            mpRef.current?.createRoom({ name, iso, mapId: nextMap, difficulty: diff, color });
+            savePrefs({ playerName: name, avatarId, avatarPhoto });
+            mpRef.current?.createRoom({ name, iso, mapId: nextMap, difficulty: diff, color, avatarId, avatarPhoto });
           }}
-          onJoinRoom={(code, iso, name, color) => {
+          onJoinRoom={(code, iso, name, color, avatarId, avatarPhoto) => {
             setWsError(null);
-            mpRef.current?.joinRoom({ code, name, iso, color });
+            savePrefs({ playerName: name, avatarId, avatarPhoto });
+            mpRef.current?.joinRoom({ code, name, iso, color, avatarId, avatarPhoto });
           }}
           onLeaveRoom={() => {
+            voiceRef.current?.dispose();
+            setSpeakingIds(new Set());
+            setMutedPeerIds(new Set());
             mpRef.current?.leaveRoom();
             engine.onLocalAction = null;
             engine.setMultiplayerRoster([]);
           }}
           onStartRoomMatch={() => mpRef.current?.startMatch()}
-          onUpdateRoomProfile={(iso, name, color) => {
-            mpRef.current?.updateProfile({ iso, name, color });
+          onUpdateRoomProfile={(iso, name, color, avatarId, avatarPhoto) => {
+            mpRef.current?.updateProfile({ iso, name, color, avatarId, avatarPhoto });
           }}
           onSetRoomMap={(nextMap, diff) => {
             mpRef.current?.setMap(nextMap, diff);
+          }}
+          onSaveProfile={(next) => {
+            savePrefs({ playerName: next.name, avatarId: next.avatarId, avatarPhoto: next.avatarPhoto });
+          }}
+          speakingIds={speakingIds}
+          mutedPeerIds={mutedPeerIds}
+          micOn={micOn}
+          micError={micError}
+          onToggleMic={() => {
+            if (!room) return;
+            void voiceRef.current?.toggleMic(selfId, room.players.map((p) => p.id));
+          }}
+          onToggleMutePeer={(playerId) => {
+            const nowMuted = voiceRef.current?.togglePeerMute(playerId);
+            setMutedPeerIds((prev) => {
+              const next = new Set(prev);
+              if (nowMuted) next.add(playerId);
+              else next.delete(playerId);
+              return next;
+            });
           }}
         />
       )}
@@ -361,6 +433,32 @@ export default function App() {
       {/* Active In-Game HUD */}
       {hud && hud.phase !== 'title' && (
         <>
+          {/* Live Multiplayer Avatars + Country Names + Voice Chat Strip */}
+          {room && (
+            <RoomVoiceBar
+              room={room}
+              selfId={selfId}
+              nations={engine.nations}
+              lang={lang}
+              speakingIds={speakingIds}
+              mutedPeerIds={mutedPeerIds}
+              micOn={micOn}
+              micError={micError}
+              onToggleMic={() => {
+                void voiceRef.current?.toggleMic(selfId, room.players.map((p) => p.id));
+              }}
+              onToggleMutePeer={(playerId) => {
+                const nowMuted = voiceRef.current?.togglePeerMute(playerId);
+                setMutedPeerIds((prev) => {
+                  const next = new Set(prev);
+                  if (nowMuted) next.add(playerId);
+                  else next.delete(playerId);
+                  return next;
+                });
+              }}
+            />
+          )}
+
           {/* Minimal Top-Left Control Bar */}
           <div className="fixed top-3 left-3 z-20 flex items-center gap-1.5 pointer-events-auto flex-wrap">
             <button

@@ -476,12 +476,36 @@ const VALID_BUILDINGS = new Set([
   'shield',
 ]);
 
+const VALID_AVATAR_IDS = new Set([
+  'emperor', 'sultan', 'knight', 'commander', 'admiral',
+  'pilot', 'pharaoh', 'viking', 'samurai', 'spy',
+  'astronaut', 'scholar', 'falcon', 'lion', 'wolf',
+  'dragon', 'tiger', 'wizard', 'gladiator', 'captain',
+]);
+
+function cleanAvatarId(raw: unknown): string {
+  return typeof raw === 'string' && VALID_AVATAR_IDS.has(raw) ? raw : 'emperor';
+}
+
+function cleanAvatarPhoto(raw: unknown): string {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 24_000) return '';
+  if (/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(raw)) return raw;
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' && raw.length <= 512 ? u.toString() : '';
+  } catch {
+    return '';
+  }
+}
+
 interface RoomPlayer {
   id: string;
   token: string;
   name: string;
   iso: string;
   color: string;
+  avatarId: string;
+  avatarPhoto: string;
   connected: boolean;
   joinedAt: number;
   lastSeen: number;
@@ -560,6 +584,8 @@ function serializeRoom(room: Room) {
       name: p.name,
       iso: p.iso,
       color: p.color,
+      avatarId: p.avatarId,
+      avatarPhoto: p.avatarPhoto,
       connected: p.connected,
     })),
   };
@@ -862,7 +888,7 @@ async function startServer() {
   const wss = new WebSocketServer({
     server: httpServer,
     path: '/ws',
-    maxPayload: 8 * 1024,
+    maxPayload: 48 * 1024,
   });
 
   wss.on('connection', (ws) => {
@@ -917,6 +943,8 @@ async function startServer() {
           name: cleanText(msg.name, 18, 'Commander'),
           iso: cleanIso(msg.iso, '860'),
           color: cleanColor(msg.color),
+          avatarId: cleanAvatarId(msg.avatarId),
+          avatarPhoto: cleanAvatarPhoto(msg.avatarPhoto),
           connected: true,
           joinedAt: now,
           lastSeen: now,
@@ -985,6 +1013,8 @@ async function startServer() {
           name: cleanText(msg.name, 18, 'Commander'),
           iso: cleanIso(msg.iso, '860'),
           color: cleanColor(msg.color),
+          avatarId: cleanAvatarId(msg.avatarId),
+          avatarPhoto: cleanAvatarPhoto(msg.avatarPhoto),
           connected: true,
           joinedAt: now,
           lastSeen: now,
@@ -1012,8 +1042,41 @@ async function startServer() {
         if (msg.name !== undefined) player.name = cleanText(msg.name, 18, player.name);
         if (msg.iso !== undefined) player.iso = cleanIso(msg.iso, player.iso);
         if (msg.color !== undefined) player.color = cleanColor(msg.color);
+        if (msg.avatarId !== undefined) player.avatarId = cleanAvatarId(msg.avatarId);
+        if (msg.avatarPhoto !== undefined) player.avatarPhoto = cleanAvatarPhoto(msg.avatarPhoto);
         player.lastSeen = now;
         broadcastRoomState(room);
+        return;
+      }
+
+      if (type === 'rtc:speaking') {
+        broadcastToRoom(room.code, {
+          type: 'rtc:speaking',
+          playerId: player.id,
+          speaking: Boolean(msg.speaking),
+        });
+        return;
+      }
+
+      if (type === 'rtc:offer' || type === 'rtc:answer' || type === 'rtc:ice') {
+        const targetPlayerId = typeof msg.targetPlayerId === 'string' ? msg.targetPlayerId : '';
+        if (!targetPlayerId || targetPlayerId === player.id || !room.players.has(targetPlayerId)) {
+          return;
+        }
+        const sockets = roomSockets.get(room.code);
+        if (!sockets) return;
+        for (const peerWs of sockets) {
+          const peerMeta = socketMeta.get(peerWs);
+          if (peerMeta?.playerId === targetPlayerId) {
+            sendJson(peerWs, {
+              type,
+              fromPlayerId: player.id,
+              sdp: type === 'rtc:ice' ? undefined : msg.sdp,
+              candidate: type === 'rtc:ice' ? msg.candidate : undefined,
+            });
+            break;
+          }
+        }
         return;
       }
 

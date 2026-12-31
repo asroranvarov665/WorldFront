@@ -2,6 +2,8 @@ import { Difficulty, Lang, MapPresetId } from './types';
 
 export interface SavedPrefs {
   playerName: string;
+  avatarId: string;
+  avatarPhoto: string;
   favoriteIso: string;
   favoriteMap: MapPresetId;
   lang: Lang;
@@ -17,6 +19,8 @@ const KEY = 'worldball_conquest_prefs_v1';
 
 const DEFAULT_PREFS: SavedPrefs = {
   playerName: 'Commander',
+  avatarId: 'emperor',
+  avatarPhoto: '',
   favoriteIso: '860',
   favoriteMap: 'world',
   lang: 'uz',

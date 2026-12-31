@@ -6,7 +6,10 @@ import {
   Globe,
   LogOut,
   Map as MapIcon,
+  Mic,
+  MicOff,
   Palette,
+  Pencil,
   Play,
   Plus,
   Search,
@@ -40,6 +43,8 @@ import {
   UI_TEXT,
 } from '../game/types';
 import { FlagBallIcon } from './FlagBallIcon';
+import { PlayerAvatar } from './PlayerAvatar';
+import { ProfileModal } from './ProfileModal';
 
 const FLAG_PATTERNS: CustomFlagPattern[] = ['tricolor', 'bicolor', 'crescent', 'cross', 'star', 'stripes'];
 const FLAG_COLORS = ['#1e3a8a', '#dc2626', '#059669', '#facc15', '#f97316', '#7c3aed', '#0ea5e9', '#f8fafc', '#111827'];
@@ -69,12 +74,34 @@ interface TitleOverlayProps {
     scenario?: ScenarioId,
     customMotto?: string
   ) => void;
-  onCreateRoom: (iso: string, difficulty: Difficulty, playerName: string, mapId: MapPresetId, color: string) => void;
-  onJoinRoom: (code: string, iso: string, playerName: string, color: string) => void;
+  onCreateRoom: (
+    iso: string,
+    difficulty: Difficulty,
+    playerName: string,
+    mapId: MapPresetId,
+    color: string,
+    avatarId: string,
+    avatarPhoto: string
+  ) => void;
+  onJoinRoom: (
+    code: string,
+    iso: string,
+    playerName: string,
+    color: string,
+    avatarId: string,
+    avatarPhoto: string
+  ) => void;
   onLeaveRoom: () => void;
   onStartRoomMatch: () => void;
-  onUpdateRoomProfile: (iso: string, name: string, color: string) => void;
+  onUpdateRoomProfile: (iso: string, name: string, color: string, avatarId?: string, avatarPhoto?: string) => void;
   onSetRoomMap: (mapId: MapPresetId, difficulty: Difficulty) => void;
+  onSaveProfile?: (next: { name: string; avatarId: string; avatarPhoto: string }) => void;
+  speakingIds?: Set<string>;
+  mutedPeerIds?: Set<string>;
+  micOn?: boolean;
+  micError?: string | null;
+  onToggleMic?: () => void;
+  onToggleMutePeer?: (playerId: string) => void;
 }
 
 export function TitleOverlay({
@@ -99,6 +126,13 @@ export function TitleOverlay({
   onStartRoomMatch,
   onUpdateRoomProfile,
   onSetRoomMap,
+  onSaveProfile,
+  speakingIds,
+  mutedPeerIds,
+  micOn = false,
+  micError = null,
+  onToggleMic,
+  onToggleMutePeer,
 }: TitleOverlayProps) {
   const [mode, setMode] = useState<'solo' | 'online'>(initialRoomCode || room ? 'online' : 'solo');
   const [gameMode, setGameMode] = useState<GameMode>(initialGameMode);
@@ -113,6 +147,9 @@ export function TitleOverlay({
     }
     return prefs.playerName || 'Commander';
   });
+  const [avatarId, setAvatarId] = useState(prefs.avatarId || 'emperor');
+  const [avatarPhoto, setAvatarPhoto] = useState(() => prefs.avatarPhoto || tgUser?.photoUrl || '');
+  const [showProfileModal, setShowProfileModal] = useState(false);
   const [search, setSearch] = useState('');
   const [joinCode, setJoinCode] = useState(initialRoomCode);
   const [copied, setCopied] = useState(false);
@@ -172,7 +209,18 @@ export function TitleOverlay({
     setSelectedIso(iso);
     if (room) {
       const n = nations.find((x) => x.iso === iso);
-      onUpdateRoomProfile(iso, playerName, n?.color || '#38bdf8');
+      onUpdateRoomProfile(iso, playerName, n?.color || '#38bdf8', avatarId, avatarPhoto);
+    }
+  };
+
+  const handleSaveProfile = (next: { name: string; avatarId: string; avatarPhoto: string }) => {
+    setPlayerName(next.name);
+    setAvatarId(next.avatarId);
+    setAvatarPhoto(next.avatarPhoto);
+    onSaveProfile?.(next);
+    if (room) {
+      const n = nations.find((x) => x.iso === selectedIso);
+      onUpdateRoomProfile(selectedIso, next.name, n?.color || '#38bdf8', next.avatarId, next.avatarPhoto);
     }
   };
 
@@ -280,6 +328,25 @@ export function TitleOverlay({
           </div>
         )}
 
+        {/* Compact Profile Bar (Nickname + Photo or 20 Avatars) */}
+        <button
+          type="button"
+          onClick={() => setShowProfileModal(true)}
+          className="mt-2.5 w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl bg-[#120e30]/85 hover:bg-[#1c1646] border border-indigo-400/25 transition-colors cursor-pointer text-left"
+        >
+          <PlayerAvatar avatarId={avatarId} avatarPhoto={avatarPhoto} size={36} />
+          <div className="min-w-0 flex-1">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300 leading-none">
+              {lang === 'uz' ? 'Profil va avatar' : 'Profile & avatar'}
+            </div>
+            <div className="text-sm font-black text-white truncate mt-0.5">{playerName}</div>
+          </div>
+          <span className="flex items-center gap-1 px-2 py-1 rounded-lg bg-white/10 text-[10px] font-bold text-sky-200 shrink-0">
+            <Pencil className="w-3 h-3" />
+            {lang === 'uz' ? 'Tahrirlash' : 'Edit'}
+          </span>
+        </button>
+
         {/* Mode Switcher: Solo | Online */}
         <div className="mt-3 grid grid-cols-2 gap-1.5 bg-[#120e30]/90 p-1 rounded-xl border border-indigo-400/25">
           <button
@@ -382,6 +449,19 @@ export function TitleOverlay({
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
+                  onClick={() => onToggleMic?.()}
+                  className={`flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer transition-colors ${
+                    micOn
+                      ? 'bg-emerald-500 text-white shadow-[0_0_8px_rgba(16,185,129,0.75)]'
+                      : 'bg-white/10 hover:bg-white/20 text-slate-200'
+                  }`}
+                  title={lang === 'uz' ? 'Mikrofon' : 'Microphone'}
+                >
+                  {micOn ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5 text-rose-300" />}
+                  <span className="hidden sm:inline">{micOn ? 'ON' : 'OFF'}</span>
+                </button>
+                <button
+                  type="button"
                   onClick={handleCopyInvite}
                   className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500/25 hover:bg-sky-500/40 text-sky-100 text-[11px] font-bold cursor-pointer"
                 >
@@ -399,32 +479,44 @@ export function TitleOverlay({
               </div>
             </div>
 
+            {micError && <div className="text-[11px] font-bold text-rose-300">{micError}</div>}
+
             <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
               {t.playersInRoom} ({room.players.length}/12)
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 max-h-[112px] overflow-y-auto">
+            <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 max-h-[148px] overflow-y-auto py-1">
               {room.players.map((pl) => {
                 const nat = nations.find((n) => n.iso === pl.iso);
+                const countryName = nat ? (lang === 'uz' ? nat.nameUz : nat.name) : pl.iso;
+                const isSelf = pl.id === selfId;
+                const isSpeaking = Boolean(speakingIds?.has(pl.id));
+                const isMuted = isSelf ? !micOn : Boolean(mutedPeerIds?.has(pl.id));
                 return (
-                  <div
+                  <button
                     key={pl.id}
-                    className={`flex items-center gap-2 px-2 py-1.5 rounded-lg border ${
-                      pl.id === selfId
-                        ? 'bg-amber-400/20 border-amber-300/60'
-                        : 'bg-[#1f1a4d]/80 border-indigo-400/20'
+                    type="button"
+                    disabled={isSelf}
+                    onClick={() => {
+                      if (!isSelf) onToggleMutePeer?.(pl.id);
+                    }}
+                    className={`flex flex-col items-center p-2 rounded-xl border transition-colors ${
+                      isSelf
+                        ? 'bg-amber-400/15 border-amber-300/60 cursor-default'
+                        : 'bg-[#1f1a4d]/85 border-indigo-400/25 hover:bg-[#2a2361] cursor-pointer'
                     }`}
                   >
-                    <FlagBallIcon iso={pl.iso} size={20} />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[11px] font-extrabold text-white truncate flex items-center gap-1">
-                        {pl.id === room.hostId && <Crown className="w-3 h-3 text-amber-300 shrink-0" />}
-                        <span className="truncate">{pl.name}</span>
-                      </div>
-                      <div className="text-[9px] text-slate-300 truncate">
-                        {nat ? (lang === 'uz' ? nat.nameUz : nat.name) : pl.iso}
-                      </div>
-                    </div>
-                  </div>
+                    <PlayerAvatar
+                      avatarId={pl.avatarId}
+                      avatarPhoto={pl.avatarPhoto}
+                      size={44}
+                      speaking={isSpeaking}
+                      isHost={pl.id === room.hostId}
+                      muted={isMuted}
+                      label={pl.name}
+                      sublabel={countryName}
+                      className="w-full"
+                    />
+                  </button>
                 );
               })}
             </div>
@@ -443,7 +535,9 @@ export function TitleOverlay({
                     difficulty,
                     playerName,
                     mapId,
-                    selectedNation?.color || '#38bdf8'
+                    selectedNation?.color || '#38bdf8',
+                    avatarId,
+                    avatarPhoto
                   )
                 }
                 className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-sky-500 hover:bg-sky-400 text-white text-xs sm:text-sm font-black cursor-pointer transition-colors"
@@ -468,7 +562,9 @@ export function TitleOverlay({
                       joinCode,
                       selectedNation?.iso || '860',
                       playerName,
-                      selectedNation?.color || '#38bdf8'
+                      selectedNation?.color || '#38bdf8',
+                      avatarId,
+                      avatarPhoto
                     )
                   }
                   className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-700 disabled:text-slate-400 text-white text-xs sm:text-sm font-black cursor-pointer disabled:cursor-not-allowed transition-colors"
@@ -726,6 +822,17 @@ export function TitleOverlay({
           )}
         </div>
       </div>
+
+      {showProfileModal && (
+        <ProfileModal
+          lang={lang}
+          name={playerName}
+          avatarId={avatarId}
+          avatarPhoto={avatarPhoto}
+          onSave={handleSaveProfile}
+          onClose={() => setShowProfileModal(false)}
+        />
+      )}
     </div>
   );
 }
