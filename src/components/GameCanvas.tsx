@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { getAvatarDef, getFrameDef, sanitizeAvatarPhoto } from '../game/avatars';
 import { GameEngine } from '../game/engine';
 import { drawCountryball, drawFlagContent } from '../game/flags';
 import { BuildingInstance, formatShort } from '../game/types';
@@ -23,6 +24,19 @@ export function GameCanvas({ engine }: GameCanvasProps) {
     shadowCanvas.width = GRID_W;
     shadowCanvas.height = GRID_H;
     const shadowCtx = shadowCanvas.getContext('2d');
+    const avatarImgCache = new Map<string, HTMLImageElement>();
+
+    const getCachedAvatarImg = (src: string): HTMLImageElement | null => {
+      const safe = sanitizeAvatarPhoto(src);
+      if (!safe) return null;
+      let img = avatarImgCache.get(safe);
+      if (!img) {
+        img = new Image();
+        img.src = safe;
+        avatarImgCache.set(safe, img);
+      }
+      return img.complete && img.naturalWidth > 0 ? img : null;
+    };
 
     const ensureShadowMask = () => {
       if (!shadowCtx || shadowMapVersion === engine.mapVersion) return;
@@ -366,12 +380,15 @@ export function GameCanvas({ engine }: GameCanvasProps) {
           ctx.strokeRect(br * 0.26, -br * 0.56, br * 0.26, br * 1.08);
           ctx.fillStyle = '#ef4444';
           ctx.fillRect(br * 0.26, -br * 0.44, br * 0.26, br * 0.14);
-          // Soft animated puff
-          const p = (now * 0.001 + b.id * 0.4) % 1;
-          ctx.fillStyle = `rgba(241, 245, 249, ${(1 - p) * 0.8})`;
-          ctx.beginPath();
-          ctx.arc(br * 0.4 + p * br * 0.28, -br * 0.68 - p * br * 0.35, br * (0.14 + p * 0.12), 0, Math.PI * 2);
-          ctx.fill();
+          // Multi-puff animated 3D rising factory smoke plume
+          for (let s = 0; s < 3; s++) {
+            const p = (now * 0.00085 + b.id * 0.4 + s * 0.33) % 1;
+            const puffR = br * (0.14 + p * 0.22);
+            ctx.fillStyle = `rgba(226, 232, 240, ${(1 - p) * 0.62})`;
+            ctx.beginPath();
+            ctx.arc(br * 0.4 + p * br * 0.55, -br * 0.62 - p * br * 0.72, puffR, 0, Math.PI * 2);
+            ctx.fill();
+          }
         }
       } else if (b.type === 'port') {
         // Crisp anchor + wave emblem for modern & medieval harbor
@@ -497,9 +514,13 @@ export function GameCanvas({ engine }: GameCanvasProps) {
     };
 
     const render = (now: number) => {
-      const dt = (now - lastTime) / 1000;
+      const dt = Math.min(0.05, Math.max(0, (now - lastTime) / 1000));
       lastTime = now;
-      engine.update(dt);
+      try {
+        engine.update(dt);
+      } catch (err) {
+        console.error('Game update error:', err);
+      }
 
       ctx.fillStyle = '#0e227e';
       ctx.fillRect(0, 0, viewW, viewH);
@@ -563,6 +584,12 @@ export function GameCanvas({ engine }: GameCanvasProps) {
       // Warm antique parchment tint in Medieval mode
       if (engine.mode === 'medieval') {
         ctx.fillStyle = 'rgba(180, 130, 58, 0.14)';
+        ctx.fillRect(0, 0, viewW, viewH);
+      }
+
+      // Soft Night Mode twilight atmosphere (with warm lights painted later)
+      if (engine.nightMode) {
+        ctx.fillStyle = 'rgba(6, 12, 38, 0.44)';
         ctx.fillRect(0, 0, viewW, viewH);
       }
 
@@ -726,45 +753,108 @@ export function GameCanvas({ engine }: GameCanvasProps) {
         ctx.restore();
       }
 
-      // Natural Resource Mines (Oil / Gold / Iron)
+      // Natural Resource Mines (Oil / Gold / Iron) — clear icons & income labels
       for (const m of engine.resourceNodes) {
         const sx = ox + (m.gx + 0.5) * t.scale;
         const sy = oy + (m.gy + 0.5) * t.scale;
-        if (sx < -24 || sx > viewW + 24 || sy < -24 || sy > viewH + 24) continue;
-        const mr = Math.max(5.5, Math.min(9.5, t.scale * 0.92));
+        if (sx < -36 || sx > viewW + 36 || sy < -36 || sy > viewH + 36) continue;
+        const mr = Math.max(7.5, Math.min(12.5, t.scale * 1.18));
         const ownerId = engine.owners[m.gy * GRID_W + m.gx];
         const isOwnedByPlayer = ownerId === engine.playerId;
+        const strokeCol = m.kind === 'gold' ? '#facc15' : m.kind === 'oil' ? '#38bdf8' : '#e2e8f0';
+
         ctx.save();
         ctx.translate(sx, sy);
-        ctx.fillStyle = isOwnedByPlayer ? 'rgba(250, 204, 21, 0.25)' : 'rgba(15, 23, 42, 0.65)';
-        ctx.strokeStyle = m.kind === 'gold' ? '#facc15' : m.kind === 'oil' ? '#38bdf8' : '#cbd5e1';
-        ctx.lineWidth = isOwnedByPlayer ? 1.8 : 1.1;
+        if (isOwnedByPlayer) {
+          const pulse = 0.25 + 0.15 * Math.sin(now * 0.0035 + m.id);
+          ctx.fillStyle = m.kind === 'gold'
+            ? `rgba(250, 204, 21, ${pulse})`
+            : m.kind === 'oil'
+              ? `rgba(56, 189, 248, ${pulse})`
+              : `rgba(226, 232, 240, ${pulse})`;
+          ctx.beginPath();
+          ctx.arc(0, 0, mr * 1.48, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = isOwnedByPlayer ? 'rgba(15, 23, 42, 0.92)' : 'rgba(15, 23, 42, 0.78)';
+        ctx.strokeStyle = strokeCol;
+        ctx.lineWidth = isOwnedByPlayer ? 2.2 : 1.4;
         ctx.beginPath();
         ctx.arc(0, 0, mr, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
 
-        if (m.kind === 'oil') {
-          ctx.fillStyle = '#0f172a';
+        ctx.font = `${Math.round(mr * 1.1)}px "Segoe UI Emoji", "Apple Color Emoji", sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(m.kind === 'oil' ? '🛢' : m.kind === 'gold' ? '💎' : '⚙️', 0, 1);
+
+        // Show crisp resource tag when zoomed in or owned by the player
+        if (t.scale >= 1.15 || isOwnedByPlayer) {
+          const label =
+            engine.lang === 'uz'
+              ? m.kind === 'gold'
+                ? 'OLTIN +130'
+                : m.kind === 'oil'
+                  ? 'NEFT +75'
+                  : 'TEMIR +8%'
+              : m.kind === 'gold'
+                ? 'GOLD +130'
+                : m.kind === 'oil'
+                  ? 'OIL +75'
+                  : 'IRON +8%';
+          ctx.font = '800 9px system-ui, sans-serif';
+          const tw = ctx.measureText(label).width + 6;
+          ctx.fillStyle = 'rgba(10, 14, 40, 0.85)';
           ctx.beginPath();
-          ctx.moveTo(0, -mr * 0.62);
-          ctx.quadraticCurveTo(mr * 0.5, mr * 0.15, 0, mr * 0.58);
-          ctx.quadraticCurveTo(-mr * 0.5, mr * 0.15, 0, -mr * 0.62);
+          ctx.roundRect(-tw / 2, mr + 2, tw, 12, 3);
           ctx.fill();
-        } else if (m.kind === 'gold') {
-          ctx.fillStyle = '#fde047';
-          ctx.beginPath();
-          ctx.moveTo(0, -mr * 0.56);
-          ctx.lineTo(mr * 0.52, 0);
-          ctx.lineTo(0, mr * 0.56);
-          ctx.lineTo(-mr * 0.52, 0);
-          ctx.closePath();
-          ctx.fill();
-        } else {
-          ctx.fillStyle = '#e2e8f0';
-          ctx.fillRect(-mr * 0.45, -mr * 0.3, mr * 0.9, mr * 0.6);
+          ctx.fillStyle = strokeCol;
+          ctx.fillText(label, 0, mr + 8.5);
         }
         ctx.restore();
+      }
+
+      // #5 Strategic Chokepoints (Bosphorus, Suez, Panama, Malacca)
+      if (engine.mapId === 'world') {
+        const chokepoints = [
+          { label: engine.lang === 'uz' ? 'BOSFOR +180' : 'BOSPHORUS +180', gx: 372, gy: 87 },
+          { label: engine.lang === 'uz' ? 'SUVAYSH +190' : 'SUEZ +190', gx: 378, gy: 106 },
+          { label: engine.lang === 'uz' ? 'PANAMA +170' : 'PANAMA +170', gx: 178, gy: 144 },
+          { label: engine.lang === 'uz' ? 'MALAKKA +185' : 'MALACCA +185', gx: 500, gy: 155 },
+        ];
+        const pulse = 0.72 + Math.sin(now * 0.004) * 0.25;
+        for (const cp of chokepoints) {
+          const sx = ox + cp.gx * t.scale;
+          const sy = oy + cp.gy * t.scale;
+          if (sx < -40 || sx > viewW + 40 || sy < -40 || sy > viewH + 40) continue;
+          ctx.save();
+          ctx.translate(sx, sy);
+          ctx.strokeStyle = `rgba(45, 212, 191, ${pulse})`;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(0, 0, Math.max(7, 4.5 * t.scale), 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.fillStyle = 'rgba(13, 148, 136, 0.9)';
+          ctx.beginPath();
+          ctx.arc(0, 0, Math.max(4.5, 3 * t.scale), 0, Math.PI * 2);
+          ctx.fill();
+
+          if (t.scale >= 0.95) {
+            ctx.font = '900 8.5px system-ui, sans-serif';
+            const tw = ctx.measureText(cp.label).width + 8;
+            ctx.fillStyle = 'rgba(8, 22, 42, 0.88)';
+            ctx.beginPath();
+            ctx.roundRect(-tw / 2, -Math.max(19, 14 + t.scale * 2), tw, 12, 4);
+            ctx.fill();
+            ctx.fillStyle = '#5eead4';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(cp.label, 0, -Math.max(13, 8 + t.scale * 2));
+          }
+          ctx.restore();
+        }
       }
 
       // Subtle golden dashed Trade Route Paths for player convoys
@@ -789,6 +879,33 @@ export function GameCanvas({ engine }: GameCanvasProps) {
         const sx = ox + (b.gx + 0.5) * t.scale;
         const sy = oy + (b.gy + 0.5) * t.scale;
         if (sx < -28 || sx > viewW + 28 || sy < -28 || sy > viewH + 28) continue;
+
+        // Warm golden night light pool (lightweight double circle, zero gradient allocation)
+        if (engine.nightMode && (b.type === 'city' || b.type === 'factory' || b.type === 'port')) {
+          const glowR = bRad * (b.type === 'city' ? 3.8 : 2.8);
+          ctx.fillStyle = b.type === 'port' ? 'rgba(56, 189, 248, 0.14)' : 'rgba(253, 224, 71, 0.14)';
+          ctx.beginPath();
+          ctx.arc(sx, sy, glowR, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = b.type === 'port' ? 'rgba(56, 189, 248, 0.28)' : 'rgba(253, 224, 71, 0.28)';
+          ctx.beginPath();
+          ctx.arc(sx, sy, glowR * 0.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Subtle animated patrol wave / beacon near ports
+        if (b.type === 'port') {
+          const ang = now * 0.0011 + b.id * 1.7;
+          const boatX = sx + Math.cos(ang) * (bRad * 1.75);
+          const boatY = sy + Math.sin(ang) * (bRad * 1.15);
+          ctx.save();
+          ctx.fillStyle = 'rgba(248, 250, 252, 0.85)';
+          ctx.beginPath();
+          ctx.arc(boatX, boatY, Math.max(1.8, bRad * 0.18), 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+
         drawBuildingIcon(b, sx, sy, bRad, now);
       }
 
@@ -1225,24 +1342,102 @@ export function GameCanvas({ engine }: GameCanvasProps) {
 
         const isKing = n.id === kingId;
         const bob = Math.sin(now * 0.0038 + n.id * 1.3) * 1.8;
+        const battleShake = n.mood === 'angry' ? Math.sin(now * 0.032 + n.id) * 1.4 : 0;
         const ballR = Math.max(
           n.isPlayer ? 16 : 11,
           Math.min(isKing ? 30 : 25, Math.sqrt(screenTiles) * 0.24)
         );
 
-        drawCountryball(
-          ctx,
-          n.iso,
-          sx,
-          sy - ballR * 0.2 + bob,
-          ballR,
-          n.mood,
-          isKing,
-          n.isPlayer,
-          n.shieldTimer > 0,
-          n.isPlayer ? engine.equippedHat : '',
-          n.isPlayer ? engine.equippedAura : ''
-        );
+        // Lightweight crimson battle halo behind Countryballs actively fighting (no gradient allocation)
+        if (n.mood === 'angry') {
+          const pulse = 0.22 + Math.sin(now * 0.012 + n.id) * 0.1;
+          ctx.fillStyle = `rgba(251, 113, 133, ${pulse})`;
+          ctx.beginPath();
+          ctx.arc(sx, sy + bob, ballR * 1.42, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        const drawSx = sx + battleShake;
+
+        const customAvatar = engine.nationAvatars.get(n.iso);
+        if (customAvatar) {
+          const ax = drawSx;
+          const ay = sy - ballR * 0.2 + bob;
+          const frame = getFrameDef(customAvatar.frame);
+          const def = getAvatarDef(customAvatar.avatarId);
+          const cachedImg = customAvatar.avatarPhoto ? getCachedAvatarImg(customAvatar.avatarPhoto) : null;
+
+          ctx.save();
+          if (frame.glowColor) {
+            ctx.shadowColor = frame.glowColor;
+            ctx.shadowBlur = 10;
+          }
+          ctx.beginPath();
+          ctx.arc(ax, ay, ballR, 0, Math.PI * 2);
+          ctx.closePath();
+          ctx.save();
+          ctx.clip();
+          if (cachedImg) {
+            ctx.drawImage(cachedImg, ax - ballR, ay - ballR, ballR * 2, ballR * 2);
+          } else {
+            const g = ctx.createLinearGradient(ax - ballR, ay - ballR, ax + ballR, ay + ballR);
+            g.addColorStop(0, def.bgFrom);
+            g.addColorStop(1, def.bgTo);
+            ctx.fillStyle = g;
+            ctx.fillRect(ax - ballR, ay - ballR, ballR * 2, ballR * 2);
+            ctx.font = `${Math.round(ballR * 1.05)}px sans-serif`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(def.emoji, ax, ay + 1);
+          }
+          ctx.restore();
+
+          // Frame ring (gold/diamond/fire or nation flag color)
+          ctx.lineWidth = n.isPlayer ? 3.2 : 2.5;
+          ctx.strokeStyle =
+            customAvatar.frame === 'fire'
+              ? '#fb923c'
+              : customAvatar.frame === 'diamond'
+                ? '#22d3ee'
+                : customAvatar.frame === 'gold'
+                  ? '#fde047'
+                  : customAvatar.frame === 'bronze'
+                    ? '#d97706'
+                    : n.isPlayer
+                      ? '#fde047'
+                      : n.color;
+          ctx.beginPath();
+          ctx.arc(ax, ay, ballR, 0, Math.PI * 2);
+          ctx.stroke();
+
+          if (n.shieldTimer > 0) {
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)';
+            ctx.lineWidth = 2.5;
+            ctx.beginPath();
+            ctx.arc(ax, ay, ballR + 4, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+          if (isKing) {
+            ctx.font = `${Math.round(ballR * 0.72)}px sans-serif`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText('👑', ax, ay - ballR * 0.85);
+          }
+          ctx.restore();
+        } else {
+          drawCountryball(
+            ctx,
+            n.iso,
+            drawSx,
+            sy - ballR * 0.2 + bob,
+            ballR,
+            n.mood,
+            isKing,
+            n.isPlayer,
+            n.shieldTimer > 0,
+            n.isPlayer ? engine.equippedHat : '',
+            n.isPlayer ? engine.equippedAura : ''
+          );
+        }
 
         if (ballR >= 12 || n.isPlayer) {
           const txt = formatShort(n.troops);
@@ -1477,7 +1672,20 @@ export function GameCanvas({ engine }: GameCanvasProps) {
           ctx.restore();
         }
 
+        // 3D Ground Shadow tracking straight below the arcing ballistic missile
         ctx.save();
+        ctx.fillStyle = 'rgba(2, 6, 23, 0.34)';
+        ctx.beginPath();
+        ctx.ellipse(sx, syLinear + 3, isNuke ? 7 : 5, isNuke ? 3 : 2.2, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+
+        // Lightweight concentric missile glow (replaces expensive mobile shadowBlur)
+        ctx.save();
+        ctx.fillStyle = isNuke ? 'rgba(163, 230, 53, 0.28)' : 'rgba(251, 113, 133, 0.3)';
+        ctx.beginPath();
+        ctx.arc(sx, sy, isNuke ? 14 : 9.5, 0, Math.PI * 2);
+        ctx.fill();
         ctx.fillStyle = isNuke ? '#a3e635' : '#fef08a';
         ctx.beginPath();
         ctx.arc(sx, sy, isNuke ? 8 : 5.5, 0, Math.PI * 2);
@@ -1534,6 +1742,29 @@ export function GameCanvas({ engine }: GameCanvasProps) {
         ctx.restore();
       }
 
+      // Soft 3D Drifting Atmospheric Clouds + Ground Shadows
+      ctx.save();
+      for (let ci = 0; ci < 6; ci++) {
+        const speed = 0.008 + (ci % 3) * 0.004;
+        const cw = 90 + (ci % 3) * 48;
+        const ch = 28 + (ci % 2) * 14;
+        const cx = ((now * speed + ci * 240) % (viewW + cw * 2)) - cw;
+        const cy = (viewH * (0.14 + (ci * 0.13) % 0.72));
+        // Shadow beneath cloud
+        ctx.fillStyle = engine.nightMode ? 'rgba(0, 0, 0, 0.05)' : 'rgba(5, 10, 38, 0.06)';
+        ctx.beginPath();
+        ctx.ellipse(cx + 14, cy + 20, cw * 0.5, ch * 0.45, 0, 0, Math.PI * 2);
+        ctx.fill();
+        // Sunlit soft cloud puff cluster
+        ctx.fillStyle = engine.nightMode ? 'rgba(148, 163, 184, 0.045)' : 'rgba(255, 255, 255, 0.075)';
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, cw * 0.46, ch * 0.45, 0, 0, Math.PI * 2);
+        ctx.ellipse(cx - cw * 0.22, cy + 3, cw * 0.3, ch * 0.36, 0, 0, Math.PI * 2);
+        ctx.ellipse(cx + cw * 0.24, cy + 4, cw * 0.32, ch * 0.34, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+
       // Celebratory Confetti Particles
       for (const p of engine.particles) {
         if (p.kind !== 'confetti') continue;
@@ -1589,7 +1820,8 @@ export function GameCanvas({ engine }: GameCanvasProps) {
         const p = f.life / f.maxLife;
         const alpha = p < 0.72 ? 1 : (1 - p) / 0.28;
         const pop = p < 0.14 ? 0.65 + (p / 0.14) * 0.55 : 1.05;
-        const size = Math.round(18 * f.scale * pop);
+        const mobileFactor = viewW < 640 ? 0.72 : 1;
+        const size = Math.max(10, Math.min(20, Math.round(16 * f.scale * pop * mobileFactor)));
 
         ctx.save();
         ctx.globalAlpha = Math.max(0, alpha);
@@ -1599,7 +1831,7 @@ export function GameCanvas({ engine }: GameCanvasProps) {
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.lineJoin = 'round';
-        ctx.lineWidth = Math.max(4, size * 0.28);
+        ctx.lineWidth = Math.max(3, size * 0.26);
         ctx.strokeStyle = '#090c1c';
         ctx.strokeText(f.text, 0, 0);
         ctx.fillStyle = f.color;

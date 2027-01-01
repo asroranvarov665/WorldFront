@@ -57,6 +57,13 @@ import {
   registerCustomFlag,
 } from './empires';
 import { GameSyncAction } from './multiplayer';
+import { calcMatchFeruzaReward } from './shop';
+import {
+  PRODUCED_UNIT_SET,
+  ProducedUnitId,
+  calcProductionDuration,
+  getProductionRecipe,
+} from './production';
 import { GRID_H, GRID_W, WorldMapData, cloneFreshNations, cloneMapData, getWorldMap } from './worldMap';
 
 interface AttackWave {
@@ -151,7 +158,39 @@ export class GameEngine {
   public unlockedCosmetics = new Set<string>(['doppi']);
   public mapVersion = 1;
   public autoGeneralOn = false;
+  public nightMode = false;
   public blockadedPorts = new Set<number>();
+  // Nation strategic resources & factory stockpile (no infinite unit spam!)
+  public oil = 60;
+  public iron = 60;
+  public oilRate = 4;
+  public ironRate = 4;
+  public stockpile: Record<ProducedUnitId, number> = {
+    tank: 1,
+    jet: 1,
+    warship: 1,
+    submarine: 0,
+    paratrooper: 1,
+  };
+  public factoryQueue: Array<{ unit: ProducedUnitId; progress: number; duration: number }> = [];
+  public factoryAutoFocus: 'off' | ProducedUnitId = 'off';
+  public unitsBuilt = 0;
+  public battlesWon = 0;
+  public goldEarned = 0;
+  public lastFeruzaEarned = 0;
+  public lastFeruzaBreakdown: string[] = [];
+  private static readonly STRATEGIC_POINTS: Array<{
+    id: string;
+    name: Record<Lang, string>;
+    gx: number;
+    gy: number;
+    bonusGold: number;
+  }> = [
+    { id: 'bosfor', name: { uz: 'Bosfor bo‘g‘ozi', en: 'Bosphorus Strait' }, gx: 372, gy: 87, bonusGold: 180 },
+    { id: 'suez', name: { uz: 'Suvaysh kanali', en: 'Suez Canal' }, gx: 378, gy: 106, bonusGold: 190 },
+    { id: 'panama', name: { uz: 'Panama kanali', en: 'Panama Canal' }, gx: 178, gy: 144, bonusGold: 170 },
+    { id: 'malacca', name: { uz: 'Malakka bo‘g‘ozi', en: 'Malacca Strait' }, gx: 500, gy: 155, bonusGold: 185 },
+  ];
   private autoAiTimer = 3.5;
   private replayTimer = 0;
   private rebelTimer = 28;
@@ -162,6 +201,8 @@ export class GameEngine {
   public difficulty: Difficulty = 'normal';
   public lang: Lang = 'uz';
   public speed: 1 | 2 = 1;
+  public speedLocked = false;
+  public nationAvatars = new Map<string, { avatarId: string; avatarPhoto: string; frame: string }>();
   public gameTime = 0;
   public attackRatio = 0.25;
   public activeTool: BuildingType | null = null;
@@ -309,6 +350,24 @@ export class GameEngine {
     this.screenShake = 0;
     this.dirtyTiles.clear();
     this.humanIds.clear();
+    this.oil = 60;
+    this.iron = 60;
+    this.oilRate = 4;
+    this.ironRate = 4;
+    this.stockpile = {
+      tank: 1,
+      jet: 1,
+      warship: 1,
+      submarine: 0,
+      paratrooper: 1,
+    };
+    this.factoryQueue = [];
+    this.factoryAutoFocus = 'off';
+    this.unitsBuilt = 0;
+    this.battlesWon = 0;
+    this.goldEarned = 0;
+    this.lastFeruzaEarned = 0;
+    this.lastFeruzaBreakdown = [];
 
     if (this.mode === 'sandbox') {
       // Empty unclaimed land sandbox! Player builds their own nation from scratch
@@ -380,8 +439,8 @@ export class GameEngine {
       if (rn) this.humanIds.add(rn.id);
     }
 
-    const diffEnemyMult = difficulty === 'easy' ? 0.78 : difficulty === 'hard' ? 1.24 : 1.0;
-    const diffPlayerMult = difficulty === 'easy' ? 1.35 : difficulty === 'hard' ? 0.95 : 1.15;
+    const diffEnemyMult = difficulty === 'easy' ? 0.85 : difficulty === 'hard' ? 1.28 : 1.06;
+    const diffPlayerMult = difficulty === 'easy' ? 1.25 : difficulty === 'hard' ? 0.96 : 1.05;
 
     for (const n of this.nations) {
       n.isPlayer = n.id === this.playerId;
@@ -389,15 +448,16 @@ export class GameEngine {
       const baseCap = this.calcMaxTroops(n);
       n.maxTroops = baseCap;
       if (isHuman) {
-        n.troops = Math.round(baseCap * 0.56 * Math.min(1.2, diffPlayerMult));
-        n.gold = difficulty === 'easy' ? 42000 : difficulty === 'hard' ? 24000 : 34000;
+        n.troops = Math.round(baseCap * 0.56 * Math.min(1.15, diffPlayerMult));
+        n.gold = difficulty === 'easy' ? 40000 : difficulty === 'hard' ? 22000 : 30000;
       } else {
-        n.troops = Math.round(baseCap * (0.28 + Math.random() * 0.24) * diffEnemyMult);
-        n.gold = Math.round((8500 + Math.sqrt(n.tiles) * 1400) * diffEnemyMult);
+        // Balanced starting armies so neighbors actually resist instead of collapsing instantly
+        n.troops = Math.round(baseCap * (0.55 + Math.random() * 0.19) * diffEnemyMult);
+        n.gold = Math.round((12000 + Math.sqrt(n.tiles) * 1650) * diffEnemyMult);
       }
       n.mood = isHuman ? 'happy' : 'neutral';
-      // Calm opening grace period (6–16s) before AI starts considering wars
-      n.lastAiTick = 6.5 + Math.random() * 10;
+      // Shorter grace period (4–10s) so the world wakes up with lively competition
+      n.lastAiTick = 4.0 + Math.random() * 6.0;
       n.aggression = 0.26 + Math.random() * 0.34;
       // Assign Capital Star coordinates & city name
       n.capitalX = n.centroidX;
@@ -471,14 +531,7 @@ export class GameEngine {
     if (customFlag) this.customFlag = { ...customFlag };
     this.resetWorld(playerIso, difficulty, playerName, false, mapId);
     sound.playDrum();
-    const p = this.getNationById(this.playerId);
-    if (p) {
-      const line =
-        this.lang === 'uz'
-          ? `${this.displayName(p)} jangga tayyor! Olg'a!`
-          : `${this.displayName(p)} enters the campaign! Forward!`;
-      void sound.speakAi(line, this.lang);
-    }
+    sound.startMusic(this.mode === 'medieval' ? 'medieval' : 'peace');
   }
 
   private hexToRgb(hex: string): [number, number, number] {
@@ -578,10 +631,6 @@ export class GameEngine {
     if (activeArrows.length > 0) {
       sound.playDrum();
       this.addReaction(p, 'attack', 1);
-      void sound.speakAi(
-        this.lang === 'uz' ? "Hujum rejasi ishga tushdi! Qanotlardan bosing!" : 'Pincer offensive launched! Close the ring!',
-        this.lang
-      );
     }
     this.emitHud(true);
   }
@@ -875,7 +924,71 @@ export class GameEngine {
   }
 
   public setSpeed(s: 1 | 2) {
+    if (this.speedLocked && s === 2) {
+      this.showToast(
+        this.lang === 'uz' ? 'Admin 2x tezlikni bloklagan!' : 'Admin locked speed to 1x!',
+        '#fb7185',
+        2
+      );
+      return;
+    }
     this.speed = s;
+    this.emitHud(true);
+  }
+
+  public setSpeedLocked(locked: boolean) {
+    this.speedLocked = locked;
+    if (locked && this.speed === 2) this.speed = 1;
+    this.emitHud(true);
+  }
+
+  public setNationAvatars(list: Array<{ iso: string; avatarId: string; avatarPhoto: string; frame: string }>) {
+    this.nationAvatars.clear();
+    for (const item of list) {
+      this.nationAvatars.set(item.iso, {
+        avatarId: item.avatarId,
+        avatarPhoto: item.avatarPhoto,
+        frame: item.frame,
+      });
+    }
+  }
+
+  public getAvailableAiNations(): Nation[] {
+    return this.nations
+      .filter((n) => n.alive && !n.isPlayer && !this.remoteIsos.has(n.iso) && n.tiles > 4)
+      .sort((a, b) => b.tiles - a.tiles)
+      .slice(0, 12);
+  }
+
+  public takeOverNation(targetId: number): boolean {
+    const next = this.getNationById(targetId);
+    if (!next || !next.alive || this.remoteIsos.has(next.iso)) return false;
+    const prev = this.getNationById(this.playerId);
+    if (prev) prev.isPlayer = false;
+    next.isPlayer = true;
+    this.playerId = next.id;
+    this.phase = 'playing';
+    this.focusPlayer();
+    sound.playVictory();
+    this.showToast(
+      this.lang === 'uz'
+        ? `${this.displayName(next)} boshqaruvini qo'lga oldingiz!`
+        : `Now commanding ${this.displayName(next)}!`,
+      '#4ade80',
+      2.6
+    );
+    this.emitHud(true);
+    return true;
+  }
+
+  public enterSpectatorMode() {
+    this.phase = 'spectating';
+    this.selectedNationId = 0;
+    this.showToast(
+      this.lang === 'uz' ? 'Tomoshabin rejimi faollashdi' : 'Spectator mode active',
+      '#38bdf8',
+      2.4
+    );
     this.emitHud(true);
   }
 
@@ -985,18 +1098,21 @@ export class GameEngine {
   }
 
   public setMultiplayerRoster(remoteIsos: string[]) {
-    this.remoteIsos = new Set(remoteIsos);
+    const localPlayer = this.getNationById(this.playerId);
+    const localIso = localPlayer?.iso;
+    this.remoteIsos = new Set(remoteIsos.filter((iso) => iso && iso !== localIso));
     this.humanIds.clear();
     if (this.playerId > 0) this.humanIds.add(this.playerId);
     for (const iso of this.remoteIsos) {
       const rn = this.nations.find((n) => n.iso === iso);
-      if (rn) this.humanIds.add(rn.id);
+      if (rn && rn.id !== this.playerId) this.humanIds.add(rn.id);
     }
   }
 
   public applyRemoteAction(fromIso: string, action: GameSyncAction) {
     const actor = this.nations.find((n) => n.iso === fromIso);
-    if (!actor || !actor.alive) return;
+    // Strict 1-player-1-nation guard: never let a remote packet pilot the local player's country
+    if (!actor || !actor.alive || actor.id === this.playerId) return;
     this.isApplyingRemote = true;
     try {
       if (action.kind === 'attack') {
@@ -1076,6 +1192,27 @@ export class GameEngine {
           actor.gold -= cost;
           actor.shieldTimer = 20;
         }
+      } else if (action.kind === 'treaty') {
+        const target = this.nations.find((n) => n.iso === action.targetIso);
+        if (target && target.alive) {
+          this.applyTreatyBetween(actor, target, action.treatyKind, false);
+        }
+      } else if (action.kind === 'resource_aid') {
+        const target = this.nations.find((n) => n.iso === action.targetIso);
+        if (target && target.alive && action.resKind === 'gold' && actor.gold >= action.amount) {
+          actor.gold -= action.amount;
+          target.gold += action.amount;
+          if (target.isPlayer) {
+            this.showToast(
+              this.lang === 'uz'
+                ? `${this.displayName(actor)} sizga +${formatShort(action.amount)} oltin yubordi!`
+                : `${this.displayName(actor)} sent +${formatShort(action.amount)} gold!`,
+              '#fde047',
+              3.2
+            );
+          }
+          this.addReaction(target, 'aid', 1);
+        }
       } else if (action.kind === 'chat') {
         this.speechBubbles = this.speechBubbles.filter((b) => b.nationId !== actor.id);
         this.speechBubbles.push({
@@ -1096,9 +1233,9 @@ export class GameEngine {
   }
 
   private calcMaxTroops(n: Nation): number {
-    // Scaled cleanly for 640x320 tile density
-    const scaledTiles = n.tiles * 0.43;
-    const base = 24000 + Math.pow(scaledTiles, 0.86) * 2850 + n.cities * 18000;
+    // Sublinear scaling keeps giant nations (e.g. Russia) strong without becoming unbeatable 15x gods
+    const scaledTiles = Math.max(1, n.tiles * 0.43);
+    const base = 28000 + Math.pow(scaledTiles, 0.7) * 3900 + n.cities * 18000;
     return Math.round(base);
   }
 
@@ -1124,44 +1261,76 @@ export class GameEngine {
     return Math.round(rate);
   }
 
-  private calcGoldRate(n: Nation): number {
-    // Include upgraded building bonuses (Lv 2 & Lv 3) and naval blockade penalties
-    let bGold = 0;
+  public getIncomeBreakdown(n: Nation): {
+    base: number;
+    tiles: number;
+    cities: number;
+    factories: number;
+    ports: number;
+    mines: number;
+    diplomacy: number;
+    total: number;
+  } {
+    let cities = 0;
+    let factories = 0;
+    let ports = 0;
     for (const b of this.buildings) {
       if (b.ownerId !== n.id) continue;
       const lvl = b.level ?? 1;
-      if (b.type === 'factory') bGold += 145 * lvl;
-      else if (b.type === 'port') bGold += (this.blockadedPorts.has(b.id) ? 20 : 115) * lvl;
-      else if (b.type === 'city') bGold += 35 * lvl;
+      if (b.type === 'factory') factories += 145 * lvl;
+      else if (b.type === 'port') ports += (this.blockadedPorts.has(b.id) ? 20 : 115) * lvl;
+      else if (b.type === 'city') cities += 35 * lvl;
     }
-    let rate = 120 + n.tiles * 0.95 + bGold;
-    // Vassal tribute income
+    const base = 120;
+    const tiles = Math.round(n.tiles * 0.95);
+    const ownedMines = this.getOwnedMines(n.id);
+    const mines = ownedMines.gold * 130 + ownedMines.oil * 75 + ownedMines.iron * 45;
+    let diplomacy = 0;
     if (n.isPlayer) {
       for (const other of this.nations) {
         if (other.alive && other.vassalOf === n.id) {
-          rate += 220 + Math.round(other.tiles * 0.45);
+          diplomacy += 220 + Math.round(other.tiles * 0.45);
         }
       }
-    } else if (n.vassalOf && n.vassalOf > 0) {
-      rate *= 0.72;
     }
-    // Resource Mine bonuses
-    const mines = this.getOwnedMines(n.id);
-    rate += mines.gold * 130 + mines.oil * 75 + mines.iron * 45;
     if (n.tradePactWith && n.tradePactWith.size > 0) {
-      rate += n.tradePactWith.size * 90;
+      diplomacy += n.tradePactWith.size * 90;
     }
     if (n.isPlayer && this.coalitionName) {
-      rate += n.allies.size * 120;
+      diplomacy += n.allies.size * 120;
     }
-    if (n.isPlayer) {
-      rate *= this.difficulty === 'easy' ? 1.32 : this.difficulty === 'hard' ? 0.95 : 1.15;
-      if (this.activeGeneral) {
-        const g = GENERALS.find((x) => x.id === this.activeGeneral);
-        if (g) rate *= g.goldMult;
+    if (this.mapId === 'world') {
+      for (const sp of GameEngine.STRATEGIC_POINTS) {
+        if (this.getChokepointOwnerId(sp.gx, sp.gy) === n.id) {
+          diplomacy += sp.bonusGold;
+        }
       }
     }
-    return Math.round(rate);
+
+    let mult = 1.0;
+    if (!n.isPlayer && n.vassalOf && n.vassalOf > 0) mult *= 0.72;
+    if (n.isPlayer) {
+      mult *= this.difficulty === 'easy' ? 1.32 : this.difficulty === 'hard' ? 0.95 : 1.15;
+      if (this.activeGeneral) {
+        const g = GENERALS.find((x) => x.id === this.activeGeneral);
+        if (g) mult *= g.goldMult;
+      }
+    }
+    const raw = base + tiles + cities + factories + ports + mines + diplomacy;
+    return {
+      base: Math.round(base * mult),
+      tiles: Math.round(tiles * mult),
+      cities: Math.round(cities * mult),
+      factories: Math.round(factories * mult),
+      ports: Math.round(ports * mult),
+      mines: Math.round(mines * mult),
+      diplomacy: Math.round(diplomacy * mult),
+      total: Math.round(raw * mult),
+    };
+  }
+
+  private calcGoldRate(n: Nation): number {
+    return this.getIncomeBreakdown(n).total;
   }
 
   private repaintTile(idx: number) {
@@ -1396,7 +1565,8 @@ export class GameEngine {
     const cost = this.getBuildingCost(tool, p);
     const t = UI_TEXT[this.lang];
 
-    if (p.gold < cost) {
+    const isProduced = PRODUCED_UNIT_SET.has(tool);
+    if (!isProduced && p.gold < cost) {
       sound.playError();
       this.showToast(t.notEnoughGold, '#fb7185');
       return;
@@ -1422,7 +1592,16 @@ export class GameEngine {
         this.showToast(t.placeOnEnemy, '#84cc16');
         return;
       }
-      p.gold -= cost;
+      if (this.stockpile.tank <= 0) {
+        sound.playError();
+        this.showToast(
+          this.lang === 'uz' ? "Tank yo'q! Zavodda ishlab chiqaring." : 'No Tanks! Produce in Factory.',
+          '#facc15',
+          2.6
+        );
+        return;
+      }
+      this.stockpile.tank -= 1;
       this.spawnTank(p.id, ownerId, gx + 0.5, gy + 0.5);
       if (!this.isApplyingRemote) this.onLocalAction?.({ kind: 'build', type: tool, gx, gy });
       this.activeTool = null;
@@ -1438,7 +1617,16 @@ export class GameEngine {
         this.showToast(t.placeOnEnemy, '#60a5fa');
         return;
       }
-      p.gold -= cost;
+      if (this.stockpile.jet <= 0) {
+        sound.playError();
+        this.showToast(
+          this.lang === 'uz' ? "Samolyot yo'q! Zavodda ishlab chiqaring." : 'No Jets! Produce in Factory.',
+          '#facc15',
+          2.6
+        );
+        return;
+      }
+      this.stockpile.jet -= 1;
       this.launchFighterJet(p.id, gx + 0.5, gy + 0.5);
       if (!this.isApplyingRemote) this.onLocalAction?.({ kind: 'build', type: tool, gx, gy });
       this.activeTool = null;
@@ -1454,7 +1642,18 @@ export class GameEngine {
         this.showToast(t.placeOnWater, tool === 'submarine' ? '#22d3ee' : '#c084fc');
         return;
       }
-      p.gold -= cost;
+      if (this.stockpile[tool] <= 0) {
+        sound.playError();
+        this.showToast(
+          this.lang === 'uz'
+            ? `${tool === 'submarine' ? 'Suv osti kemasi' : 'Kema'} yo'q! Zavod/Portda ishlab chiqaring.`
+            : `No ${tool}! Build in Factory/Port.`,
+          '#facc15',
+          2.6
+        );
+        return;
+      }
+      this.stockpile[tool] -= 1;
       if (tool === 'submarine') {
         this.spawnSubmarine(p.id, gx + 0.5, gy + 0.5);
       } else {
@@ -1473,7 +1672,16 @@ export class GameEngine {
         this.showToast(t.placeOnEnemy, '#f472b6');
         return;
       }
-      p.gold -= cost;
+      if (this.stockpile.paratrooper <= 0) {
+        sound.playError();
+        this.showToast(
+          this.lang === 'uz' ? "Desant yo'q! Zavodda ishlab chiqaring." : 'No Paratroopers! Produce in Factory.',
+          '#facc15',
+          2.6
+        );
+        return;
+      }
+      this.stockpile.paratrooper -= 1;
       this.launchParatrooper(p.id, gx + 0.5, gy + 0.5);
       this.activeTool = null;
       sound.playParachute();
@@ -1515,10 +1723,6 @@ export class GameEngine {
       sound.playSatellite();
       this.pushNews('sat', p);
       this.showToast(this.lang === 'uz' ? 'Sputnik razvedkasi faol (35s)!' : 'Satellite Recon active (35s)!', '#67e8f9', 3);
-      void sound.speakAi(
-        this.lang === 'uz' ? "Sun'iy yo'ldosh orbitaga chiqdi! Barcha dushmanlar ko'rinmoqda!" : 'Satellite online! Revealing all enemy forces!',
-        this.lang
-      );
       this.activeTool = null;
       this.emitHud(true);
       return;
@@ -1867,6 +2071,7 @@ export class GameEngine {
     d.atWarWith.set(attackerId, this.gameTime + 25);
     if (a.isPlayer) {
       this.lastWarTargetId = defenderId;
+      sound.playChargeHorn();
       if (!this.isApplyingRemote) {
         this.onLocalAction?.({ kind: 'attack', targetIso: d.iso, ratio, gx: hintX, gy: hintY });
       }
@@ -2070,7 +2275,8 @@ export class GameEngine {
           Math.hypot(b.gx - targetX, b.gy - targetY) < 28
       );
 
-    sound.playMissile();
+    const pan = this.calcPan(targetX);
+    sound.playMissile(pan);
     this.missiles.push({
       id: this.nextId++,
       ownerId,
@@ -2187,6 +2393,32 @@ export class GameEngine {
         });
         sound.playExplosion();
         this.screenShake = Math.max(this.screenShake, 7);
+        // G2: Capital Siege triggers brief partisan rebellion if victim still holds land!
+        if (oldN.tiles > 12) {
+          oldN.troops = Math.min(oldN.maxTroops, oldN.troops + Math.round(oldN.maxTroops * 0.14));
+          this.floatingTexts.push({
+            id: this.nextId++,
+            x: oldN.centroidX,
+            y: oldN.centroidY - 3,
+            vx: 0,
+            vy: -7,
+            text: this.lang === 'uz' ? '🔥 Partizanlar!' : '🔥 Partisans!',
+            color: '#fb923c',
+            scale: 1.1,
+            angle: 0,
+            life: 0,
+            maxLife: 2.4,
+          });
+          if (oldN.isPlayer || winner.isPlayer) {
+            this.showToast(
+              this.lang === 'uz'
+                ? `🔥 ${this.displayName(oldN)} poytaxti quladi — partizanlar qo'zg'oldi!`
+                : `🔥 ${this.displayName(oldN)} capital fell — partisans rose up!`,
+              '#fb923c',
+              2.6
+            );
+          }
+        }
       }
       for (const b of this.buildings) {
         if (b.gx === x && b.gy === y && b.ownerId === oldOwnerId) {
@@ -2277,12 +2509,6 @@ export class GameEngine {
           recruitTroops: Math.round(14000 + Math.min(28000, winner.maxTroops * 0.14)),
           executeGold: Math.round(16000 + Math.min(35000, loot * 1.4)),
         };
-        void sound.speakAi(
-          this.lang === 'uz'
-            ? `${this.displayName(victim)} rahbari asir olindi! Qaror qabul qiling!`
-            : `${this.displayName(victim)} leader captured! Decide their fate!`,
-          this.lang
-        );
       }
     }
 
@@ -2290,8 +2516,21 @@ export class GameEngine {
 
     if (victim.isPlayer && this.phase === 'playing') {
       this.phase = 'defeat';
+      const xpGain = Math.max(40, Math.round(this.peakPlayerPct * 6 + victim.conqueredCount * 0.4));
+      const reward = calcMatchFeruzaReward({
+        victory: false,
+        rank: this.getNationRank(victim.id),
+        conquered: victim.conqueredCount,
+        worldPct: this.peakPlayerPct,
+        unitsBuilt: this.unitsBuilt,
+        difficulty: this.difficulty,
+      });
+      this.lastFeruzaEarned = reward.total;
+      this.lastFeruzaBreakdown = reward.breakdown;
       savePrefs({
         matches: this.getPrefsNum('matches') + 1,
+        xp: this.getPrefsNum('xp') + xpGain,
+        feruza: this.getPrefsNum('feruza') + reward.total,
         bestWorldPct: Math.max(this.getPrefsNum('bestWorldPct'), this.peakPlayerPct),
         totalConquered: this.getPrefsNum('totalConquered') + victim.conqueredCount,
       });
@@ -2299,7 +2538,160 @@ export class GameEngine {
     }
   }
 
-  private getPrefsNum(key: 'matches' | 'bestWorldPct' | 'totalConquered' | 'wins'): number {
+  private getNationRank(id: number): number {
+    const sorted = this.nations.filter((n) => n.alive).sort((a, b) => b.tiles - a.tiles);
+    const idx = sorted.findIndex((n) => n.id === id);
+    return idx >= 0 ? idx + 1 : sorted.length + 1;
+  }
+
+  private getChokepointOwnerId(gx: number, gy: number): number {
+    // Check a small radius around the canal so bordering land owners claim control
+    const counts = new Map<number, number>();
+    for (let dy = -6; dy <= 6; dy++) {
+      for (let dx = -6; dx <= 6; dx++) {
+        const nx = gx + dx;
+        const ny = gy + dy;
+        if (nx < 0 || nx >= GRID_W || ny < 0 || ny >= GRID_H) continue;
+        const o = this.owners[ny * GRID_W + nx];
+        if (o > 0) counts.set(o, (counts.get(o) || 0) + 1);
+      }
+    }
+    let bestId = 0;
+    let bestCount = 0;
+    for (const [id, c] of counts.entries()) {
+      if (c > bestCount) {
+        bestCount = c;
+        bestId = id;
+      }
+    }
+    return bestId;
+  }
+
+  public sendTreaty(targetId: number, treatyKind: 'peace' | 'pact' | 'break_pact' | 'war') {
+    const p = this.getNationById(this.playerId);
+    const target = this.getNationById(targetId);
+    if (!p || !target || !p.alive || !target.alive || p.id === target.id) return;
+    this.applyTreatyBetween(p, target, treatyKind, true);
+    if (this.onLocalAction && !this.isApplyingRemote) {
+      this.onLocalAction({ kind: 'treaty', targetIso: target.iso, treatyKind });
+    }
+    this.emitHud(true);
+  }
+
+  private applyTreatyBetween(
+    actor: Nation,
+    target: Nation,
+    treatyKind: 'peace' | 'pact' | 'break_pact' | 'war',
+    isLocal: boolean
+  ) {
+    if (treatyKind === 'peace') {
+      const until = this.gameTime + 300; // 5 minutes peace treaty
+      actor.allies.set(target.id, Math.max(actor.allies.get(target.id) || 0, until));
+      target.allies.set(actor.id, Math.max(target.allies.get(actor.id) || 0, until));
+      actor.atWarWith.delete(target.id);
+      target.atWarWith.delete(actor.id);
+      this.showToast(
+        this.lang === 'uz'
+          ? `🕊 ${this.displayName(actor)} ↔ ${this.displayName(target)}: 5 daq tinchlik!`
+          : `🕊 Peace treaty: ${this.displayName(actor)} ↔ ${this.displayName(target)} (5m)`,
+        '#34d399',
+        3.4
+      );
+      this.pushNews('ally', actor, target);
+    } else if (treatyKind === 'pact') {
+      const until = this.gameTime + 360;
+      actor.allies.set(target.id, until);
+      target.allies.set(actor.id, until);
+      if (!actor.tradePactWith) actor.tradePactWith = new Map();
+      if (!target.tradePactWith) target.tradePactWith = new Map();
+      actor.tradePactWith.set(target.id, until);
+      target.tradePactWith.set(actor.id, until);
+      actor.atWarWith.delete(target.id);
+      target.atWarWith.delete(actor.id);
+      sound.playBuild();
+      this.showToast(
+        this.lang === 'uz'
+          ? `🤝 Mudofaa pakti va savdo: ${this.displayName(actor)} & ${this.displayName(target)} (+90/s)`
+          : `🤝 Defense & trade pact: ${this.displayName(actor)} & ${this.displayName(target)} (+90/s)`,
+        '#38bdf8',
+        3.4
+      );
+      this.pushNews('ally', actor, target);
+    } else if (treatyKind === 'break_pact' || treatyKind === 'war') {
+      const wasAlly = actor.allies.has(target.id) || Boolean(actor.tradePactWith?.has(target.id));
+      actor.allies.delete(target.id);
+      target.allies.delete(actor.id);
+      actor.tradePactWith?.delete(target.id);
+      target.tradePactWith?.delete(actor.id);
+      const warUntil = this.gameTime + 300;
+      actor.atWarWith.set(target.id, warUntil);
+      target.atWarWith.set(actor.id, warUntil);
+      if (wasAlly) {
+        sound.playDrum();
+        this.showToast(
+          this.lang === 'uz'
+            ? `⚠️ XIYONAT! ${this.displayName(actor)} ittifoqni buzdi → ${this.displayName(target)}!`
+            : `⚠️ BETRAYAL! ${this.displayName(actor)} broke pact with ${this.displayName(target)}!`,
+          '#f43f5e',
+          4.2
+        );
+      } else if (isLocal) {
+        sound.playDrum();
+        this.showToast(
+          this.lang === 'uz'
+            ? `⚔️ URUSH E’LON QILINDI: ${this.displayName(target)}!`
+            : `⚔️ WAR DECLARED ON ${this.displayName(target)}!`,
+          '#fb7185',
+          3.2
+        );
+      }
+      this.pushNews('war', actor, target);
+    }
+  }
+
+  public sendResourceAid(targetId: number, resKind: 'gold' | 'oil' | 'iron', amount: number) {
+    const p = this.getNationById(this.playerId);
+    const target = this.getNationById(targetId);
+    if (!p || !target || !p.alive || !target.alive || p.id === target.id || amount <= 0) return;
+    if (resKind === 'gold') {
+      if (p.gold < amount) {
+        sound.playError();
+        this.showToast(UI_TEXT[this.lang].notEnoughGold, '#fb7185');
+        return;
+      }
+      p.gold -= amount;
+      target.gold += amount;
+    } else if (resKind === 'oil') {
+      if (this.oil < amount) {
+        sound.playError();
+        this.showToast(this.lang === 'uz' ? 'Neft yetarli emas!' : 'Not enough oil!', '#fb7185');
+        return;
+      }
+      this.oil -= amount;
+    } else {
+      if (this.iron < amount) {
+        sound.playError();
+        this.showToast(this.lang === 'uz' ? 'Temir yetarli emas!' : 'Not enough iron!', '#fb7185');
+        return;
+      }
+      this.iron -= amount;
+    }
+    this.addReaction(target, 'aid', 1);
+    sound.playBuild();
+    this.showToast(
+      this.lang === 'uz'
+        ? `🎁 ${this.displayName(target)} ga +${resKind === 'gold' ? formatShort(amount) : amount} ${resKind === 'gold' ? 'oltin' : resKind === 'oil' ? 'neft' : 'temir'} yuborildi!`
+        : `🎁 Sent +${resKind === 'gold' ? formatShort(amount) : amount} ${resKind} to ${this.displayName(target)}!`,
+      '#34d399',
+      2.8
+    );
+    if (this.onLocalAction && !this.isApplyingRemote) {
+      this.onLocalAction({ kind: 'resource_aid', targetIso: target.iso, resKind, amount });
+    }
+    this.emitHud(true);
+  }
+
+  private getPrefsNum(key: 'matches' | 'bestWorldPct' | 'totalConquered' | 'wins' | 'xp' | 'feruza'): number {
     try {
       const raw = localStorage.getItem('worldball_conquest_prefs_v1');
       if (!raw) return 0;
@@ -2380,7 +2772,7 @@ export class GameEngine {
       return;
     }
 
-    if (this.phase !== 'playing' || this.planningMode) return;
+    if ((this.phase !== 'playing' && this.phase !== 'spectating') || this.planningMode) return;
 
     const dt = Math.min(dtReal, 0.05) * this.speed;
     this.gameTime += dt;
@@ -2454,7 +2846,7 @@ export class GameEngine {
       if (!this.humanIds.has(n.id)) {
         n.lastAiTick -= dt;
         if (n.lastAiTick <= 0) {
-          n.lastAiTick = 5.5 + Math.random() * 6.5;
+          n.lastAiTick = 2.6 + Math.random() * 2.6;
           this.runAiDecision(n);
         }
       }
@@ -2498,6 +2890,45 @@ export class GameEngine {
       }
     }
 
+    // Strategic Oil & Iron income + Factory Production Queue tick for player
+    if (player && player.alive) {
+      const mines = this.getOwnedMines(player.id);
+      this.oilRate = Math.round(3 + mines.oil * 6 + player.ports * 2 + player.tiles * 0.004);
+      this.ironRate = Math.round(3 + mines.iron * 7 + player.factories * 3 + player.tiles * 0.004);
+      this.oil = Math.min(9999, this.oil + this.oilRate * dt);
+      this.iron = Math.min(9999, this.iron + this.ironRate * dt);
+
+      if (this.factoryQueue.length === 0 && this.factoryAutoFocus !== 'off') {
+        this.queueUnitProduction(this.factoryAutoFocus, true);
+      }
+      if (this.factoryQueue.length > 0) {
+        const job = this.factoryQueue[0];
+        job.progress += dt;
+        if (job.progress >= job.duration) {
+          this.factoryQueue.shift();
+          this.stockpile[job.unit] = (this.stockpile[job.unit] || 0) + 1;
+          this.unitsBuilt += 1;
+          const r = getProductionRecipe(job.unit);
+          sound.playFactoryReady();
+          this.showToast(
+            this.lang === 'uz'
+              ? `${r.emoji} ${r.label.uz} tayyor! (Omborda: ${this.stockpile[job.unit]})`
+              : `${r.emoji} ${r.label.en} ready! (Stock: ${this.stockpile[job.unit]})`,
+            r.accent,
+            2.4
+          );
+          this.emitHud(true);
+        }
+      }
+      // Adaptive soundtrack mood follows current battle intensity
+      const activePlayerWar = this.waves.some(
+        (w) => w.attackerId === player.id || w.defenderId === player.id
+      );
+      sound.setMusicMood(
+        this.mode === 'medieval' ? 'medieval' : activePlayerWar ? 'war' : 'peace'
+      );
+    }
+
     // Periodic Replay timelapse snapshot every 3.5 seconds
     this.replayTimer += dt;
     if (this.replayTimer >= 3.5) {
@@ -2505,16 +2936,23 @@ export class GameEngine {
       this.recordReplayFrame();
     }
 
-    // #5 Rebellion & Partisan uprisings in overextended empires
+    // #6 Partisan & Rebellion uprisings in overextended empires
     this.rebelTimer -= dt;
     if (this.rebelTimer <= 0) {
-      this.rebelTimer = 26 + Math.random() * 18;
+      this.rebelTimer = 22 + Math.random() * 14;
       if (this.mode !== 'sandbox' && this.nations.length < 180) {
         const big = this.nations.find(
-          (n) => n.alive && n.tiles > 550 && n.conqueredCount >= 2 && n.troops < n.maxTroops * 0.48
+          (n) => n.alive && n.tiles > 900 && n.conqueredCount >= 2 && n.troops < n.maxTroops * 0.62
         );
-        if (big && Math.random() < 0.55) {
+        if (big && Math.random() < 0.65) {
           this.triggerRebellion(big);
+          this.showToast(
+            this.lang === 'uz'
+              ? `🔥 Partizan qo‘zg‘oloni! ${this.displayName(big)} hududida isyon!`
+              : `🔥 Partisan uprising inside ${this.displayName(big)}!`,
+            '#fb923c',
+            3.5
+          );
         }
       }
     }
@@ -2536,13 +2974,26 @@ export class GameEngine {
     if (player && player.alive && this.mode !== 'sandbox') {
       const pct = (player.tiles / Math.max(1, this.mapData.totalLandTiles)) * 100;
       if (pct > this.peakPlayerPct) this.peakPlayerPct = pct;
-      if (aliveCount <= 1 || pct >= 68) {
+      if (aliveCount <= 1 || pct >= 95) {
         this.phase = 'victory';
         sound.playVictory();
         this.spawnConfetti(player.centroidX, player.centroidY, 55);
+        const xpGain = Math.max(200, Math.round(220 + this.peakPlayerPct * 8));
+        const reward = calcMatchFeruzaReward({
+          victory: true,
+          rank: 1,
+          conquered: player.conqueredCount,
+          worldPct: this.peakPlayerPct,
+          unitsBuilt: this.unitsBuilt,
+          difficulty: this.difficulty,
+        });
+        this.lastFeruzaEarned = reward.total;
+        this.lastFeruzaBreakdown = reward.breakdown;
         savePrefs({
           wins: this.getPrefsNum('wins') + 1,
           matches: this.getPrefsNum('matches') + 1,
+          xp: this.getPrefsNum('xp') + xpGain,
+          feruza: this.getPrefsNum('feruza') + reward.total,
           bestWorldPct: Math.max(this.getPrefsNum('bestWorldPct'), this.peakPlayerPct),
           totalConquered: this.getPrefsNum('totalConquered') + player.conqueredCount,
         });
@@ -2555,13 +3006,27 @@ export class GameEngine {
   }
 
   private runAiDecision(n: Nation) {
-    if (n.gold > 14000 && Math.random() < 0.25 && n.cities < 6) {
+    // 1. Build economy & defensive forts when threatened or wealthy
+    if (n.atWarWith.size > 0 && n.gold > 9000 && n.forts < 3 && Math.random() < 0.35) {
+      const fortCost = this.getBuildingCost('fort', n);
+      if (n.gold >= fortCost) {
+        n.gold -= fortCost;
+        n.forts++;
+        this.buildings.push({
+          id: this.nextId++,
+          type: 'fort',
+          ownerId: n.id,
+          gx: Math.max(2, Math.min(GRID_W - 3, Math.round(n.centroidX))),
+          gy: Math.max(2, Math.min(GRID_H - 3, Math.round(n.centroidY))),
+        });
+      }
+    } else if (n.gold > 12000 && Math.random() < 0.32 && n.cities < 7) {
       const cCost = this.getBuildingCost('city', n);
       if (n.gold >= cCost) {
         n.gold -= cCost;
         n.cities++;
       }
-    } else if (n.gold > 11000 && Math.random() < 0.22 && n.factories < 5) {
+    } else if (n.gold > 9500 && Math.random() < 0.3 && n.factories < 6) {
       const fCost = this.getBuildingCost('factory', n);
       if (n.gold >= fCost) {
         n.gold -= fCost;
@@ -2569,32 +3034,72 @@ export class GameEngine {
       }
     }
 
-    if (this.gameTime > 45 && n.gold > 45000 && n.atWarWith.size > 0 && Math.random() < 0.04) {
+    // 2. Counter-attack aggressively if currently at war (real pushback!)
+    if (n.atWarWith.size > 0 && n.troops > n.maxTroops * 0.28) {
+      const enemies = Array.from(n.atWarWith.keys())
+        .map((id) => this.getNationById(id))
+        .filter((e): e is Nation => Boolean(e && e.alive && !n.allies.has(e.id)));
+      if (enemies.length > 0) {
+        const threat = enemies.sort((a, b) => b.tiles - a.tiles)[0];
+        if (Math.random() < 0.65) {
+          this.launchAttack(n.id, threat.id, 0.32 + Math.random() * 0.14);
+        }
+        // Threat coalition: if a neighbor is being crushed by a giant aggressor, pull another neighbor to ally & counter
+        if (threat.isPlayer && threat.conqueredCount >= 2 && this.difficulty !== 'easy' && Math.random() < 0.14) {
+          const nearby = this.nations.find(
+            (o) =>
+              o.alive &&
+              o.id !== n.id &&
+              !o.isPlayer &&
+              !this.humanIds.has(o.id) &&
+              !o.allies.has(threat.id) &&
+              Math.hypot(o.centroidX - threat.centroidX, o.centroidY - threat.centroidY) < 95
+          );
+          if (nearby && !n.allies.has(nearby.id)) {
+            const exp = this.gameTime + 60;
+            n.allies.set(nearby.id, exp);
+            nearby.allies.set(n.id, exp);
+            nearby.atWarWith.set(threat.id, this.gameTime + 35);
+            this.pushNews('ally', n, nearby);
+            this.showToast(
+              this.lang === 'uz'
+                ? `${this.displayName(n)} va ${this.displayName(nearby)} sizga qarshi birlashdi!`
+                : `${this.displayName(n)} & ${this.displayName(nearby)} formed a defense pact!`,
+              '#fb923c',
+              2.8
+            );
+          }
+        }
+        return;
+      }
+    }
+
+    if (this.gameTime > 38 && n.gold > 38000 && n.atWarWith.size > 0 && Math.random() < 0.08) {
       const enemies = Array.from(n.atWarWith.keys());
       const target = this.getNationById(enemies[(Math.random() * enemies.length) | 0]);
-      if (target && target.alive && !target.isPlayer) {
-        n.gold -= 32000;
+      if (target && target.alive) {
+        n.gold -= 30000;
         this.fireMissile(n.id, target.centroidX, target.centroidY, 'missile');
       }
     }
 
     const troopPct = n.troops / Math.max(1, n.maxTroops);
-    if (troopPct < 0.52) return;
-    if (Math.random() > n.aggression * 0.45) return;
+    if (troopPct < 0.46) return;
+    if (Math.random() > Math.min(0.85, n.aggression * 0.85)) return;
 
     const nbId = this.findWeakestNeighbor(n);
     if (nbId > 0) {
       const nb = this.nations[nbId - 1];
-      if (nb.alive && n.troops > nb.troops * 0.72) {
-        this.launchAttack(n.id, nbId, 0.22 + Math.random() * 0.16);
+      if (nb.alive && n.troops > nb.troops * 0.68) {
+        this.launchAttack(n.id, nbId, 0.28 + Math.random() * 0.16);
       }
-    } else if (n.coastalCount > 0 && troopPct > 0.78 && Math.random() < 0.04) {
+    } else if (n.coastalCount > 0 && troopPct > 0.72 && Math.random() < 0.06) {
       const candidates = this.nations.filter(
         (o) => o.alive && o.id !== n.id && !o.isPlayer && o.coastalCount > 0 && !n.allies.has(o.id)
       );
       if (candidates.length > 0) {
         const tgt = candidates[(Math.random() * candidates.length) | 0];
-        this.tryLaunchNavalLanding(n, tgt, Math.floor(n.troops * 0.25));
+        this.tryLaunchNavalLanding(n, tgt, Math.floor(n.troops * 0.28));
       }
     }
   }
@@ -2694,11 +3199,22 @@ export class GameEngine {
             : 1.0;
         const ironDefMult = 1 + this.getOwnedMines(d.id).iron * 0.08;
         const satAtkMult = a.isPlayer && this.satelliteTimer > 0 ? 0.87 : 1.0;
+        // Homeland defense + Capital garrison resistance so defenders fight back hard
+        const nearCapital =
+          d.capitalAlive &&
+          d.capitalX !== undefined &&
+          d.capitalY !== undefined &&
+          Math.hypot(tx - d.capitalX, ty - d.capitalY) <= 22;
+        const homelandDefMult = nearCapital ? 1.42 : 1.22;
+        // Supply-line overextension friction keeps giant superpowers (like Russia) balanced
+        const overextensionMult = 1 + Math.min(0.42, Math.max(0, (a.tiles - 1000) / 4800));
         const tileCost = Math.max(
-          150,
-          (260 + defDensity * 1.05) *
+          210,
+          (320 + defDensity * 1.18) *
             fortMult *
             shieldMult *
+            homelandDefMult *
+            overextensionMult *
             techAtkMult *
             empireAtkMult *
             techDefMult *
@@ -2706,7 +3222,7 @@ export class GameEngine {
             genDefMult *
             ironDefMult *
             satAtkMult *
-            (a.isPlayer && this.difficulty === 'easy' ? 0.72 : 1.0)
+            (a.isPlayer && this.difficulty === 'easy' ? 0.75 : 1.0)
         );
         const defTroopLoss = Math.min(d.troops, defDensity * 0.85);
 
@@ -3203,7 +3719,7 @@ export class GameEngine {
           life: 0,
           maxLife: 1.0,
         });
-        sound.playExplosion(false);
+        sound.playExplosion(false, this.calcPan(px));
         continue;
       }
 
@@ -3223,7 +3739,7 @@ export class GameEngine {
     const isNuke = m.kind === 'nuke';
 
     if (isNuke) {
-      sound.playNuke();
+      sound.playNuke(this.calcPan(m.targetX));
       this.screenShake = Math.min(14, this.screenShake + 11);
       this.screenFlash = 0.72;
       this.radiationZones.push({
@@ -3235,7 +3751,7 @@ export class GameEngine {
         maxLife: 24,
       });
     } else {
-      sound.playExplosion(true);
+      sound.playExplosion(true, this.calcPan(m.targetX));
       this.screenShake = Math.min(8, this.screenShake + 4.5);
     }
 
@@ -3722,11 +4238,32 @@ export class GameEngine {
       satelliteTimer: this.satelliteTimer,
       capturedLeader: this.capturedLeader,
       ownedMines: this.getOwnedMines(this.playerId),
+      resources: p
+        ? {
+            population: Math.round(p.tiles * 85_000 + p.cities * 650_000),
+            oil: Math.floor(this.oil),
+            oilRate: this.oilRate,
+            iron: Math.floor(this.iron),
+            ironRate: this.ironRate,
+          }
+        : undefined,
+      stockpile: { ...this.stockpile },
+      activeUnits: {
+        tank: this.tanks.filter((u) => u.ownerId === this.playerId).length,
+        jet: this.jets.filter((u) => u.ownerId === this.playerId).length,
+        warship: this.boats.filter((b) => b.ownerId === this.playerId && b.kind === 'warship').length,
+        submarine: this.boats.filter((b) => b.ownerId === this.playerId && b.kind === 'submarine').length,
+        paratrooper: this.paratroopers.filter((pr) => pr.ownerId === this.playerId).length,
+      },
+      factoryQueue: this.factoryQueue.map((j) => ({ ...j })),
+      factoryAutoFocus: this.factoryAutoFocus,
+      incomeBreakdown: p ? this.getIncomeBreakdown(p) : undefined,
       trainsCount: this.trains.filter((tr) => tr.ownerId === this.playerId).length,
       bridgesCount: this.bridges.length,
       sandboxTool: this.sandboxTool,
       customMotto: this.customMotto,
-      aiVoiceOn: sound.isAiVoiceEnabled(),
+      musicEnabled: sound.isMusicEnabled(),
+      nightMode: this.nightMode,
       autoGeneralOn: this.autoGeneralOn,
       hasSave: this.hasSavedCampaign(),
       blockadedPortsCount: this.blockadedPorts.size,
@@ -3747,6 +4284,38 @@ export class GameEngine {
       equippedHat: this.equippedHat,
       equippedAura: this.equippedAura,
       unlockedCosmetics: Array.from(this.unlockedCosmetics),
+      chokepoints:
+        this.mapId === 'world'
+          ? GameEngine.STRATEGIC_POINTS.map((sp) => {
+              const ownerId = this.getChokepointOwnerId(sp.gx, sp.gy);
+              const owner = ownerId > 0 ? this.getNationById(ownerId) : undefined;
+              return {
+                ...sp,
+                ownerId,
+                ownerIso: owner?.iso || '',
+              };
+            })
+          : [],
+      matchStats: {
+        unitsBuilt: this.unitsBuilt,
+        battlesWon: p?.conqueredCount || this.battlesWon,
+        goldEarned: Math.round(p ? p.goldRate * Math.max(1, this.gameTime * 0.5) : 0),
+        feruzaEarned: this.lastFeruzaEarned,
+        feruzaBreakdown: this.lastFeruzaBreakdown,
+        mvpLabel: p
+          ? p.conqueredCount >= 6
+            ? this.lang === 'uz'
+              ? 'Buyuk Fathkor'
+              : 'Grand Conqueror'
+            : this.unitsBuilt >= 5
+              ? this.lang === 'uz'
+                ? 'Sanoat Ustasi'
+                : 'Factory Master'
+              : this.lang === 'uz'
+                ? 'Sarkarda'
+                : 'Commander'
+          : 'Commander',
+      },
       player: p
         ? {
             id: p.id,
@@ -3831,6 +4400,76 @@ export class GameEngine {
     });
   }
 
+  // --- Factory Production Queue API (no infinite unit spam!) ---
+  public setFactoryAutoFocus(focus: 'off' | ProducedUnitId) {
+    this.factoryAutoFocus = focus;
+    this.emitHud(true);
+  }
+
+  public queueUnitProduction(unit: ProducedUnitId, silent = false): boolean {
+    const p = this.getNationById(this.playerId);
+    if (!p || !p.alive) return false;
+    if (this.factoryQueue.length >= 6) {
+      if (!silent) {
+        sound.playError();
+        this.showToast(
+          this.lang === 'uz' ? "Ishlab chiqarish navbati to'lgan (maks 6)" : 'Factory queue is full (max 6)',
+          '#fb7185'
+        );
+      }
+      return false;
+    }
+    const recipe = getProductionRecipe(unit);
+    if (recipe.needsPort && p.ports <= 0) {
+      if (!silent) {
+        sound.playError();
+        this.showToast(
+          this.lang === 'uz' ? 'Avval sohilga Port quring!' : 'Build a coastal Port first!',
+          '#38bdf8'
+        );
+      }
+      return false;
+    }
+    if (p.gold < recipe.goldCost || this.oil < recipe.oilCost || this.iron < recipe.ironCost) {
+      if (!silent) {
+        sound.playError();
+        this.showToast(
+          this.lang === 'uz' ? 'Resurs yetarli emas (Oltin/Neft/Temir)' : 'Not enough Gold/Oil/Iron',
+          '#fb7185'
+        );
+      }
+      return false;
+    }
+    p.gold -= recipe.goldCost;
+    this.oil -= recipe.oilCost;
+    this.iron -= recipe.ironCost;
+    const duration = calcProductionDuration(unit, p.factories, p.ports);
+    this.factoryQueue.push({ unit, progress: 0, duration });
+    if (!silent) {
+      sound.playBuild();
+      this.showToast(
+        this.lang === 'uz'
+          ? `${recipe.emoji} ${recipe.label.uz} navbatga qo'shildi (${duration}s)`
+          : `${recipe.emoji} ${recipe.label.en} queued (${duration}s)`,
+        recipe.accent,
+        2.0
+      );
+    }
+    this.emitHud(true);
+    return true;
+  }
+
+  public cancelProductionJob(index: number) {
+    if (index < 0 || index >= this.factoryQueue.length) return;
+    const [job] = this.factoryQueue.splice(index, 1);
+    const p = this.getNationById(this.playerId);
+    const recipe = getProductionRecipe(job.unit);
+    if (p) p.gold += Math.round(recipe.goldCost * 0.8);
+    this.oil = Math.min(9999, this.oil + Math.round(recipe.oilCost * 0.8));
+    this.iron = Math.min(9999, this.iron + Math.round(recipe.ironCost * 0.8));
+    this.emitHud(true);
+  }
+
   // --- New gameplay systems helpers ---
   public getOwnedMines(ownerId: number): { oil: number; gold: number; iron: number } {
     let oil = 0;
@@ -3879,10 +4518,6 @@ export class GameEngine {
     this.activeGeneral = id;
     sound.playAlly();
     this.showToast(`${def.name[this.lang]}!`, '#facc15', 2.8);
-    void sound.speakAi(
-      this.lang === 'uz' ? `${def.name.uz} qo'shinga boshchilik qilmoqda!` : `${def.name.en} takes command!`,
-      this.lang
-    );
     this.emitHud(true);
   }
 
@@ -3995,8 +4630,13 @@ export class GameEngine {
     this.emitHud(true);
   }
 
-  public toggleAiVoice() {
-    sound.setAiVoice(!sound.isAiVoiceEnabled());
+  public calcPan(worldX: number): number {
+    const halfSpan = Math.max(80, GRID_W / Math.max(1, this.camera.zoom * 2));
+    return Math.max(-0.85, Math.min(0.85, (worldX - this.camera.cx) / halfSpan));
+  }
+
+  public toggleNightMode() {
+    this.nightMode = !this.nightMode;
     this.emitHud(true);
   }
 

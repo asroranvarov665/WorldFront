@@ -9,13 +9,16 @@ import {
   Crosshair,
   Crown,
   Download,
+  Eye,
   FastForward,
   FlaskConical,
   Globe,
   History,
+  Lock,
+  LogOut,
   Maximize2,
-  Mic,
-  MicOff,
+  Moon,
+  Music,
   Pause,
   PenTool,
   Play,
@@ -23,18 +26,23 @@ import {
   Save,
   Shield,
   Sparkles,
+  Sun,
   Trash2,
   Users,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { ActionDock } from './components/ActionDock';
+import { AdminPanelModal } from './components/AdminPanelModal';
 import { BottomHud } from './components/BottomHud';
+import { ChannelSubscribeGate } from './components/ChannelSubscribeGate';
 import { EmoteChatBar } from './components/EmoteChatBar';
 import { EmpireRiseBanner } from './components/EmpireRiseBanner';
 import { EndModal } from './components/EndModal';
+import { FactoryProductionModal } from './components/FactoryProductionModal';
 import { GameCanvas } from './components/GameCanvas';
 import { GeneralsPanel, ShopPanel } from './components/GeneralsShopPanels';
+import { GlobalLeaderboardModal } from './components/GlobalLeaderboardModal';
 import { LeaderCaptureModal } from './components/LeaderCaptureModal';
 import { Leaderboard } from './components/Leaderboard';
 import { NationInspector } from './components/NationInspector';
@@ -43,17 +51,22 @@ import { ReplayModal } from './components/ReplayModal';
 import { RoomVoiceBar } from './components/RoomVoiceBar';
 import { CoalitionPanel, TechPanel } from './components/TechCoalitionModals';
 import { TitleOverlay } from './components/TitleOverlay';
+import { TopResourceBar } from './components/TopResourceBar';
 import { sound } from './game/audio';
+import { getLevelInfo } from './game/avatars';
 import { ScenarioId } from './game/content';
 import { GameEngine } from './game/engine';
-import { MultiplayerClient, RoomState } from './game/multiplayer';
+import { GlobalChatMessage, GlobalVoicePeer, MultiplayerClient, RoomState } from './game/multiplayer';
+import { ShopItem } from './game/shop';
 import { loadPrefs, savePrefs } from './game/storage';
 import {
   TelegramStatus,
   TelegramUser,
+  checkChannelSubscription,
   fetchTelegramStatus,
   initTelegramWebApp,
   setTelegramClosingConfirm,
+  shareMatchResultInTelegram,
   shareRoomInTelegram,
   submitTelegramScore,
   telegramHaptic,
@@ -94,6 +107,10 @@ export default function App() {
   const [showShop, setShowShop] = useState(false);
   const [showReplay, setShowReplay] = useState(false);
   const [showEmpireMenu, setShowEmpireMenu] = useState(false);
+  const [showLeaderboard, setShowLeaderboard] = useState(false);
+  const [showAdmin, setShowAdmin] = useState(false);
+  const [showFactory, setShowFactory] = useState(false);
+  const [fuizSubscribed, setFuizSubscribed] = useState<boolean>(() => Boolean(initialPrefs.fuizSubscribed));
   const [tgUser, setTgUser] = useState<TelegramUser | null>(tgLaunch.user);
   const [tgStatus, setTgStatus] = useState<TelegramStatus>({
     configured: false,
@@ -106,15 +123,34 @@ export default function App() {
   const [speakingIds, setSpeakingIds] = useState<Set<string>>(() => new Set());
   const [mutedPeerIds, setMutedPeerIds] = useState<Set<string>>(() => new Set());
 
+  // Global Chat + Global Voice Chat + Feruza Shop UI refresh state
+  const [prefsTick, setPrefsTick] = useState(0);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [selfGlobalId, setSelfGlobalId] = useState('');
+  const [globalMessages, setGlobalMessages] = useState<GlobalChatMessage[]>([]);
+  const [globalVoicePeers, setGlobalVoicePeers] = useState<GlobalVoicePeer[]>([]);
+  const [globalVoiceJoined, setGlobalVoiceJoined] = useState(false);
+  const [globalMicEnabled, setGlobalMicEnabled] = useState(false);
+  const [globalMicError, setGlobalMicError] = useState<string | null>(null);
+
   const engineRef = useRef<GameEngine | null>(null);
   const mpRef = useRef<MultiplayerClient | null>(null);
   const voiceRef = useRef<VoiceChatManager | null>(null);
+  const globalVoiceRef = useRef<VoiceChatManager | null>(null);
+  const globalSelfIdRef = useRef('');
+  const globalVoiceJoinedRef = useRef(false);
   const scoreSentRef = useRef(false);
 
   if (!engineRef.current) {
-    sound.setMuted(initialPrefs.muted);
+    sound.configure({
+      muted: initialPrefs.muted,
+      musicEnabled: initialPrefs.musicEnabled ?? true,
+      musicVolume: initialPrefs.musicVolume ?? 0.45,
+      sfxVolume: initialPrefs.sfxVolume ?? 0.85,
+    });
     const eng = new GameEngine((snapshot) => setHud(snapshot), initialPrefs.favoriteMap || 'world');
     eng.lang = initialPrefs.lang;
+    eng.nightMode = Boolean(initialPrefs.nightMode);
     engineRef.current = eng;
   }
 
@@ -131,11 +167,33 @@ export default function App() {
           setTgUser(verified);
         }
       });
+      // Automatically skip @FuizStudioGames gate if the player is already subscribed in Telegram
+      if (!initialPrefs.fuizSubscribed) {
+        void checkChannelSubscription(tgLaunch.initData).then((res) => {
+          if (active && res.subscribed) {
+            savePrefs({ fuizSubscribed: true });
+            setFuizSubscribed(true);
+          }
+        });
+      }
     }
     return () => {
       active = false;
     };
-  }, [tgLaunch.initData]);
+  }, [tgLaunch.initData, initialPrefs.fuizSubscribed]);
+
+  // Global first-gesture audio unlock for mobile Chrome / iOS Safari / Telegram WebView
+  useEffect(() => {
+    const unlock = () => sound.unlock();
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('touchstart', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('touchstart', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
 
   useEffect(() => {
     if (!tgLaunch.inTelegram) return;
@@ -153,15 +211,50 @@ export default function App() {
       telegramHaptic(hud.phase === 'victory' ? 'success' : 'error');
       if (tgLaunch.initData) {
         const p = hud.player;
+        const saved = loadPrefs();
+        const lvl = getLevelInfo(saved.xp || 0, lang);
         void submitTelegramScore({
           initData: tgLaunch.initData,
           won: hud.phase === 'victory',
           worldPct: p?.worldPct ?? 0,
           conquered: p?.tiles ?? 0,
+          avatarId: saved.avatarId,
+          avatarFrame: saved.avatarFrame,
+          level: lvl.level,
         });
       }
     }
-  }, [hud, tgLaunch.initData]);
+  }, [hud, tgLaunch.initData, lang]);
+
+  // Sync admin 2x speed lock from room state into GameEngine
+  useEffect(() => {
+    engine.setSpeedLocked(Boolean(room?.speedLocked));
+  }, [engine, room?.speedLocked]);
+
+  // Sync player & online players' avatars onto the world map Countryballs
+  const playerIso = hud?.player?.iso || '';
+  useEffect(() => {
+    const saved = loadPrefs();
+    const list: Array<{ iso: string; avatarId: string; avatarPhoto: string; frame: string }> = [];
+    if (room && room.players.length > 0) {
+      for (const pl of room.players) {
+        list.push({
+          iso: pl.iso,
+          avatarId: pl.avatarId || 'emperor',
+          avatarPhoto: pl.avatarPhoto || '',
+          frame: pl.avatarFrame || 'default',
+        });
+      }
+    } else if (playerIso) {
+      list.push({
+        iso: playerIso,
+        avatarId: saved.avatarId || 'emperor',
+        avatarPhoto: saved.avatarPhoto || tgUser?.photoUrl || '',
+        frame: saved.avatarFrame || 'default',
+      });
+    }
+    engine.setNationAvatars(list);
+  }, [engine, room, playerIso, tgUser?.photoUrl, hud?.phase]);
 
   useEffect(() => {
     const voice = new VoiceChatManager({
@@ -186,14 +279,42 @@ export default function App() {
     });
     voiceRef.current = voice;
 
+    const globalVoice = new VoiceChatManager({
+      sendSignal: (type, targetId, payload) => {
+        mpRef.current?.sendGlobalVoiceSignal(type, targetId, payload);
+      },
+      sendSpeaking: (speaking) => {
+        mpRef.current?.sendGlobalSpeaking(speaking);
+      },
+      onSpeakingChange: () => {
+        // Server broadcasts authoritative global voice speaking state
+      },
+      onMicStateChange: (enabled, err) => {
+        setGlobalMicEnabled(enabled);
+        setGlobalMicError(err || null);
+      },
+    });
+    globalVoiceRef.current = globalVoice;
+
     const mp = new MultiplayerClient({
+      onStatus: (ok) => setWsConnected(ok),
       onRoomState: (nextRoom, id) => {
         setRoom(nextRoom);
         setSelfId(id);
         setWsError(null);
         if (nextRoom) {
-          setMapId(nextRoom.mapId);
-          engine.switchMapPreview(nextRoom.mapId, nextRoom.players.find((p) => p.id === id)?.iso || '860');
+          const me = nextRoom.players.find((p) => p.id === id);
+          const remoteIsos = nextRoom.players
+            .filter((p) => p.id !== id && p.iso !== me?.iso)
+            .map((p) => p.iso);
+          engine.setMultiplayerRoster(remoteIsos);
+          engine.setSpeedLocked(Boolean(nextRoom.speedLocked));
+
+          // CRITICAL: Never reset an active game when players join/leave/update profile!
+          if (engine.phase === 'title' && nextRoom.status === 'lobby') {
+            setMapId(nextRoom.mapId);
+            engine.switchMapPreview(nextRoom.mapId, me?.iso || '860');
+          }
           void voice.syncPeers(id, nextRoom.players.map((p) => p.id));
           try {
             const url = new URL(window.location.href);
@@ -212,8 +333,11 @@ export default function App() {
         setRoom(startedRoom);
         setSelfId(id);
         const me = startedRoom.players.find((p) => p.id === id);
-        const remoteIsos = startedRoom.players.filter((p) => p.id !== id).map((p) => p.iso);
+        const remoteIsos = startedRoom.players
+          .filter((p) => p.id !== id && p.iso !== me?.iso)
+          .map((p) => p.iso);
         engine.setMultiplayerRoster(remoteIsos);
+        engine.setSpeedLocked(Boolean(startedRoom.speedLocked));
         engine.onLocalAction = (action) => mp.sendAction(action);
         setMapId(startedRoom.mapId);
         void voice.syncPeers(id, startedRoom.players.map((p) => p.id));
@@ -221,11 +345,40 @@ export default function App() {
           me?.iso || '860',
           startedRoom.difficulty,
           me?.name || initialPrefs.playerName || 'Commander',
-          startedRoom.mapId
+          startedRoom.mapId,
+          startedRoom.gameMode || 'classic',
+          undefined,
+          startedRoom.scenario || 'modern'
         );
       },
       onAction: (evt) => {
         engine.applyRemoteAction(evt.fromIso, evt.action);
+      },
+      onGlobalInit: (gid, msgs, peers) => {
+        globalSelfIdRef.current = gid;
+        setSelfGlobalId(gid);
+        setGlobalMessages(msgs);
+        setGlobalVoicePeers(peers);
+      },
+      onGlobalMessage: (message) => {
+        setGlobalMessages((prev) => {
+          if (prev.some((m) => m.id === message.id)) return prev;
+          return [...prev.slice(-59), message];
+        });
+      },
+      onGlobalVoicePeers: (peers) => {
+        setGlobalVoicePeers(peers);
+        if (globalVoiceJoinedRef.current && globalSelfIdRef.current) {
+          void globalVoice.syncPeers(
+            globalSelfIdRef.current,
+            peers.map((p) => p.peerId)
+          );
+        }
+      },
+      onGlobalVoiceSignal: (signal) => {
+        if (globalVoiceJoinedRef.current) {
+          void globalVoice.handleSignal(signal);
+        }
       },
       onVoiceSignal: (signal) => {
         void voice.handleSignal(signal);
@@ -241,12 +394,26 @@ export default function App() {
       onError: (msg) => {
         setWsError(msg);
       },
+      onKicked: (reason) => {
+        voice.dispose();
+        setSpeakingIds(new Set());
+        setMutedPeerIds(new Set());
+        setRoom(null);
+        engine.onLocalAction = null;
+        engine.setMultiplayerRoster([]);
+        engine.setSpeedLocked(false);
+        setWsError(reason);
+        engine.showToast(reason, '#fb7185', 3.5);
+      },
     });
     mpRef.current = mp;
+    // Connect immediately so Global Chat & live online voice peers load on the Main Menu
+    mp.connect();
 
     return () => {
       engine.onLocalAction = null;
       voice.dispose();
+      globalVoice.dispose();
       mp.disconnect();
     };
   }, [engine, initialPrefs.playerName]);
@@ -356,16 +523,68 @@ export default function App() {
   };
 
   const t = UI_TEXT[lang];
-  const prefs = loadPrefs();
+  const prefs = useMemo(() => loadPrefs(), [prefsTick, hud?.phase]);
   const activeToolDef = hud?.activeTool ? BUILDING_DEFS.find((d) => d.id === hud.activeTool) : null;
+
+  const equipShopItem = (item: ShopItem) => {
+    const patch: Record<string, string> = {};
+    if (item.category === 'frame') patch.avatarFrame = item.value;
+    else if (item.category === 'title') patch.activeTitle = item.value;
+    else if (item.category === 'badge') patch.activeChatBadge = item.value;
+    else if (item.category === 'skin') patch.activeSkin = item.value;
+    savePrefs(patch);
+    setPrefsTick((n) => n + 1);
+    if (room) {
+      const updated = loadPrefs();
+      mpRef.current?.updateProfile({
+        avatarFrame: updated.avatarFrame,
+        title: updated.activeTitle,
+        chatBadge: updated.activeChatBadge,
+      });
+    }
+    engine.showToast(
+      lang === 'uz' ? `${item.emoji} ${item.label.uz} taqildi!` : `${item.emoji} Equipped ${item.label.en}!`,
+      '#2dd4bf',
+      2.2
+    );
+  };
+
+  const handleBuyShopItem = (item: ShopItem) => {
+    const cur = loadPrefs();
+    const owned = cur.ownedShopItems || [];
+    if (owned.includes(item.id)) {
+      equipShopItem(item);
+      return;
+    }
+    if ((cur.feruza ?? 0) < item.price) return;
+    savePrefs({
+      feruza: (cur.feruza ?? 0) - item.price,
+      ownedShopItems: [...owned, item.id],
+    });
+    equipShopItem(item);
+  };
 
   return (
     <div className="relative w-full h-full overflow-hidden select-none bg-[#0a1652]">
       {/* Live Full-Viewport World Conquest Canvas */}
       <GameCanvas engine={engine} />
 
+      {/* First-entry @FuizStudioGames subscription gate (auto-skipped if already subscribed) */}
+      {!fuizSubscribed && (
+        <ChannelSubscribeGate
+          lang={lang}
+          initData={tgLaunch.initData}
+          inTelegram={tgLaunch.inTelegram}
+          onChangeLang={handleToggleLang}
+          onSubscribed={() => {
+            savePrefs({ fuizSubscribed: true });
+            setFuizSubscribed(true);
+          }}
+        />
+      )}
+
       {/* Title Screen Overlay floating over live map */}
-      {hud?.phase === 'title' && (
+      {fuizSubscribed && hud?.phase === 'title' && (
         <TitleOverlay
           nations={engine.nations}
           prefs={prefs}
@@ -382,15 +601,36 @@ export default function App() {
           onChangeLang={handleToggleLang}
           onChangeMap={handleChangeMap}
           onStart={handleStart}
-          onCreateRoom={(iso, diff, name, nextMap, color, avatarId, avatarPhoto) => {
+          onCreateRoom={(iso, diff, name, nextMap, color, avatarId, avatarPhoto, avatarFrame) => {
             setWsError(null);
-            savePrefs({ playerName: name, avatarId, avatarPhoto });
-            mpRef.current?.createRoom({ name, iso, mapId: nextMap, difficulty: diff, color, avatarId, avatarPhoto });
+            savePrefs({ playerName: name, avatarId, avatarPhoto, avatarFrame });
+            mpRef.current?.createRoom({
+              name,
+              iso,
+              mapId: nextMap,
+              difficulty: diff,
+              color,
+              avatarId,
+              avatarPhoto,
+              avatarFrame,
+              title: prefs.activeTitle || '',
+              chatBadge: prefs.activeChatBadge || '',
+            });
           }}
-          onJoinRoom={(code, iso, name, color, avatarId, avatarPhoto) => {
+          onJoinRoom={(code, iso, name, color, avatarId, avatarPhoto, avatarFrame) => {
             setWsError(null);
-            savePrefs({ playerName: name, avatarId, avatarPhoto });
-            mpRef.current?.joinRoom({ code, name, iso, color, avatarId, avatarPhoto });
+            savePrefs({ playerName: name, avatarId, avatarPhoto, avatarFrame });
+            mpRef.current?.joinRoom({
+              code,
+              name,
+              iso,
+              color,
+              avatarId,
+              avatarPhoto,
+              avatarFrame,
+              title: prefs.activeTitle || '',
+              chatBadge: prefs.activeChatBadge || '',
+            });
           }}
           onLeaveRoom={() => {
             voiceRef.current?.dispose();
@@ -399,17 +639,37 @@ export default function App() {
             mpRef.current?.leaveRoom();
             engine.onLocalAction = null;
             engine.setMultiplayerRoster([]);
+            engine.setSpeedLocked(false);
           }}
           onStartRoomMatch={() => mpRef.current?.startMatch()}
-          onUpdateRoomProfile={(iso, name, color, avatarId, avatarPhoto) => {
-            mpRef.current?.updateProfile({ iso, name, color, avatarId, avatarPhoto });
+          onUpdateRoomProfile={(iso, name, color, avatarId, avatarPhoto, avatarFrame) => {
+            mpRef.current?.updateProfile({
+              iso,
+              name,
+              color,
+              avatarId,
+              avatarPhoto,
+              avatarFrame,
+              title: prefs.activeTitle || '',
+              chatBadge: prefs.activeChatBadge || '',
+            });
           }}
-          onSetRoomMap={(nextMap, diff) => {
-            mpRef.current?.setMap(nextMap, diff);
+          onSetRoomMap={(nextMap, diff, gMode, scen) => {
+            mpRef.current?.setMap(nextMap, diff, gMode, scen);
           }}
           onSaveProfile={(next) => {
-            savePrefs({ playerName: next.name, avatarId: next.avatarId, avatarPhoto: next.avatarPhoto });
+            savePrefs({
+              playerName: next.name,
+              avatarId: next.avatarId,
+              avatarPhoto: next.avatarPhoto,
+              avatarFrame: next.avatarFrame,
+            });
+            setPrefsTick((n) => n + 1);
           }}
+          onBuyShopItem={handleBuyShopItem}
+          onEquipShopItem={equipShopItem}
+          onOpenLeaderboard={() => setShowLeaderboard(true)}
+          onOpenAdmin={() => setShowAdmin(true)}
           speakingIds={speakingIds}
           mutedPeerIds={mutedPeerIds}
           micOn={micOn}
@@ -426,6 +686,71 @@ export default function App() {
               else next.delete(playerId);
               return next;
             });
+          }}
+          wsConnected={wsConnected}
+          selfGlobalId={selfGlobalId}
+          globalMessages={globalMessages}
+          globalVoicePeers={globalVoicePeers}
+          globalVoiceJoined={globalVoiceJoined}
+          globalMicEnabled={globalMicEnabled}
+          globalMicError={globalMicError}
+          onSendGlobalText={(text) => {
+            const p = loadPrefs();
+            mpRef.current?.sendGlobalChat({
+              text,
+              name: p.playerName || 'Commander',
+              iso: p.favoriteIso || '860',
+              avatarId: p.avatarId || 'emperor',
+              avatarPhoto: p.avatarPhoto || '',
+              avatarFrame: p.avatarFrame || 'default',
+              title: p.activeTitle || '',
+              chatBadge: p.activeChatBadge || '',
+            });
+          }}
+          onSendGlobalVoice={(audioDataUrl, durationSec) => {
+            const p = loadPrefs();
+            mpRef.current?.sendGlobalVoice({
+              audioDataUrl,
+              durationSec,
+              name: p.playerName || 'Commander',
+              iso: p.favoriteIso || '860',
+              avatarId: p.avatarId || 'emperor',
+              avatarPhoto: p.avatarPhoto || '',
+              avatarFrame: p.avatarFrame || 'default',
+              title: p.activeTitle || '',
+              chatBadge: p.activeChatBadge || '',
+            });
+          }}
+          onToggleGlobalVoice={() => {
+            if (globalVoiceJoinedRef.current) {
+              globalVoiceJoinedRef.current = false;
+              setGlobalVoiceJoined(false);
+              globalVoiceRef.current?.dispose();
+              mpRef.current?.leaveGlobalVoice();
+            } else {
+              const p = loadPrefs();
+              globalVoiceJoinedRef.current = true;
+              setGlobalVoiceJoined(true);
+              mpRef.current?.joinGlobalVoice({
+                name: p.playerName || 'Commander',
+                iso: p.favoriteIso || '860',
+                avatarId: p.avatarId || 'emperor',
+                avatarPhoto: p.avatarPhoto || '',
+                avatarFrame: p.avatarFrame || 'default',
+              });
+            }
+          }}
+          onToggleGlobalMic={() => {
+            if (!globalVoiceJoinedRef.current || !globalSelfIdRef.current) return;
+            void globalVoiceRef.current?.toggleMic(
+              globalSelfIdRef.current,
+              globalVoicePeers.map((p) => p.peerId)
+            );
+          }}
+          nightMode={Boolean(hud?.nightMode ?? engine.nightMode)}
+          onToggleNightMode={() => {
+            engine.toggleNightMode();
+            savePrefs({ nightMode: engine.nightMode });
           }}
         />
       )}
@@ -459,106 +784,186 @@ export default function App() {
             />
           )}
 
-          {/* Minimal Top-Left Control Bar */}
-          <div className="fixed top-3 left-3 z-20 flex items-center gap-1.5 pointer-events-auto flex-wrap">
+          {/* Clean Minimal Top-Left Control Bar — all extra tools neatly inside 1 menu */}
+          <div className="fixed top-3 left-2.5 sm:left-3 z-30 flex items-center gap-1 sm:gap-1.5 pointer-events-auto">
             <button
               type="button"
               onClick={() => engine.togglePause()}
-              className="hud-panel h-9 px-3 rounded-xl flex items-center gap-1.5 text-xs font-extrabold text-white hover:bg-white/15 transition-colors cursor-pointer"
+              className="hud-panel h-9 px-2 sm:px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-extrabold text-white hover:bg-white/15 transition-colors cursor-pointer"
               title={t.menu}
             >
               <Pause className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">{t.menu}</span>
             </button>
-            <button
-              type="button"
-              onClick={handleToggleMute}
-              className="hud-panel h-9 w-9 rounded-xl flex items-center justify-center text-white hover:bg-white/15 transition-colors cursor-pointer"
-              aria-label="Sound"
-            >
-              {muted ? <VolumeX className="w-4 h-4 text-rose-300" /> : <Volume2 className="w-4 h-4 text-emerald-300" />}
-            </button>
-            <button
-              type="button"
-              onClick={() => engine.toggleAiVoice()}
-              className={`hud-panel h-9 px-2 rounded-xl flex items-center gap-1 text-[11px] font-extrabold transition-colors cursor-pointer ${
-                hud.aiVoiceOn ? 'text-cyan-200 ring-1 ring-cyan-300/60' : 'text-slate-400 hover:bg-white/15'
-              }`}
-              title={t.voiceOn}
-            >
-              {hud.aiVoiceOn ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
-            </button>
+
             <button
               type="button"
               onClick={() => engine.setSpeed(hud.speed === 1 ? 2 : 1)}
-              className={`hud-panel h-9 px-2.5 rounded-xl flex items-center gap-1 text-xs font-mono font-extrabold transition-colors cursor-pointer ${
-                hud.speed === 2 ? 'text-amber-300 ring-1 ring-amber-300/70' : 'text-white hover:bg-white/15'
+              className={`hud-panel h-9 px-2 sm:px-2.5 rounded-xl flex items-center gap-1 text-xs font-mono font-extrabold transition-colors cursor-pointer ${
+                room?.speedLocked
+                  ? 'text-rose-300 opacity-75 ring-1 ring-rose-400/50'
+                  : hud.speed === 2
+                    ? 'text-amber-300 ring-1 ring-amber-300/70'
+                    : 'text-white hover:bg-white/15'
               }`}
-              title="Speed"
+              title={room?.speedLocked ? (lang === 'uz' ? '2x bloklangan' : '2x locked') : 'Speed'}
             >
-              <FastForward className="w-3.5 h-3.5" />
+              {room?.speedLocked ? <Lock className="w-3.5 h-3.5" /> : <FastForward className="w-3.5 h-3.5" />}
               {hud.speed}x
             </button>
-            <button
-              type="button"
-              onClick={() => engine.fitWorld()}
-              className="hud-panel h-9 w-9 rounded-xl flex items-center justify-center text-white hover:bg-white/15 transition-colors cursor-pointer"
-              title={t.fitMap}
-            >
-              <Maximize2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => engine.focusPlayer()}
-              className="hud-panel h-9 w-9 rounded-xl flex items-center justify-center text-amber-300 hover:bg-white/15 transition-colors cursor-pointer"
-              title={t.focusMe}
-            >
-              <Crosshair className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => handleToggleLang(lang === 'uz' ? 'en' : 'uz')}
-              className="hud-panel h-9 px-2.5 rounded-xl hidden sm:flex items-center gap-1 text-[11px] font-extrabold text-sky-200 hover:bg-white/15 transition-colors cursor-pointer"
-            >
-              <Globe className="w-3.5 h-3.5" />
-              {lang.toUpperCase()}
-            </button>
 
-            {room && (
-              <button
-                type="button"
-                onClick={handleCopyRoomLink}
-                className="hud-panel h-9 px-2.5 rounded-xl flex items-center gap-1.5 text-[11px] font-mono font-extrabold text-sky-200 hover:bg-white/15 transition-colors cursor-pointer"
-                title={t.copyLink}
-              >
-                <Users className="w-3.5 h-3.5 text-emerald-300" />
-                {room.code} ({room.players.length})
-                {copiedCode ? (
-                  <Check className="w-3 h-3 text-emerald-300" />
-                ) : (
-                  <Copy className="w-3 h-3 opacity-70" />
-                )}
-              </button>
-            )}
-
-            {/* Single sleek Imperiya Menu button (A2: cleans up mobile & desktop top bar!) */}
+            {/* Single Unified Boshqaruv / Imperiya Dropdown Menu */}
             <div className="relative">
               <button
                 type="button"
                 onClick={() => setShowEmpireMenu((v) => !v)}
-                className={`hud-panel h-9 px-2.5 rounded-xl flex items-center gap-1 text-[11px] font-black transition-colors cursor-pointer ${
-                  showEmpireMenu || hud.autoGeneralOn
+                className={`hud-panel h-9 px-2 sm:px-2.5 rounded-xl flex items-center gap-1 text-[11px] font-black transition-colors cursor-pointer ${
+                  showEmpireMenu || hud.autoGeneralOn || hud.planningMode
                     ? 'bg-amber-400/25 text-amber-200 ring-1 ring-amber-300'
                     : 'text-amber-200 hover:bg-white/15'
                 }`}
               >
                 <Crown className="w-3.5 h-3.5" />
-                <span>{t.empireMenu}</span>
+                {lang === 'uz' ? (
+                  <>
+                    <span className="hidden sm:inline">Boshqaruv</span>
+                    <span className="sm:hidden">Menyu</span>
+                  </>
+                ) : (
+                  <span>Menu</span>
+                )}
                 <ChevronDown className="w-3 h-3" />
               </button>
 
               {showEmpireMenu && (
-                <div className="absolute left-0 top-11 z-40 hud-panel rounded-xl p-1.5 w-[184px] flex flex-col gap-1 animate-pop-in shadow-2xl">
+                <div className="absolute left-0 top-11 z-40 hud-panel rounded-2xl p-2 w-[216px] flex flex-col gap-1 animate-pop-in shadow-2xl max-h-[75vh] overflow-y-auto">
+                  {/* Quick Controls Grid */}
+                  <div className="grid grid-cols-3 gap-1 pb-1.5 mb-1 border-b border-white/10">
+                    <button
+                      type="button"
+                      onClick={handleToggleMute}
+                      className="flex flex-col items-center gap-0.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-[9px] font-bold text-slate-200 cursor-pointer"
+                    >
+                      {muted ? <VolumeX className="w-4 h-4 text-rose-300" /> : <Volume2 className="w-4 h-4 text-emerald-300" />}
+                      {lang === 'uz' ? 'Ovoz' : 'SFX'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleLang(lang === 'uz' ? 'en' : 'uz')}
+                      className="flex flex-col items-center gap-0.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-[9px] font-bold text-sky-200 cursor-pointer"
+                    >
+                      <Globe className="w-4 h-4" />
+                      {lang.toUpperCase()}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        engine.focusPlayer();
+                        setShowEmpireMenu(false);
+                      }}
+                      className="flex flex-col items-center gap-0.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-[9px] font-bold text-amber-200 cursor-pointer"
+                    >
+                      <Crosshair className="w-4 h-4" />
+                      {lang === 'uz' ? 'Mening yer' : 'Focus'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        engine.fitWorld();
+                        setShowEmpireMenu(false);
+                      }}
+                      className="flex flex-col items-center gap-0.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-[9px] font-bold text-slate-200 cursor-pointer"
+                    >
+                      <Maximize2 className="w-4 h-4" />
+                      {lang === 'uz' ? 'Butun' : 'Fit'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !sound.isMusicEnabled();
+                        sound.setMusicEnabled(next);
+                        savePrefs({ musicEnabled: next });
+                        if (next) sound.startMusic();
+                        engine.emitHud(true);
+                      }}
+                      className={`flex flex-col items-center gap-0.5 py-1.5 rounded-lg text-[9px] font-bold cursor-pointer ${
+                        hud.musicEnabled !== false ? 'bg-teal-500/20 text-teal-200' : 'bg-white/5 text-slate-400'
+                      }`}
+                    >
+                      <Music className="w-4 h-4" />
+                      {lang === 'uz' ? 'Musiqa' : 'Music'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        engine.toggleNightMode();
+                        savePrefs({ nightMode: engine.nightMode });
+                      }}
+                      className={`flex flex-col items-center gap-0.5 py-1.5 rounded-lg text-[9px] font-bold cursor-pointer ${
+                        hud.nightMode ? 'bg-indigo-500/35 text-amber-200' : 'bg-white/5 hover:bg-white/15 text-sky-200'
+                      }`}
+                    >
+                      {hud.nightMode ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4 text-amber-300" />}
+                      {hud.nightMode ? (lang === 'uz' ? 'Tun' : 'Night') : lang === 'uz' ? 'Kun' : 'Day'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (hud.planningMode) engine.executePlannedArrows();
+                        else engine.togglePlanningMode();
+                        setShowEmpireMenu(false);
+                      }}
+                      className={`col-span-3 flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-[10px] font-bold cursor-pointer ${
+                        hud.planningMode ? 'bg-amber-400 text-[#1b1236]' : 'bg-white/5 hover:bg-white/15 text-amber-200'
+                      }`}
+                    >
+                      {hud.planningMode ? <Play className="w-3.5 h-3.5 fill-current" /> : <PenTool className="w-3.5 h-3.5" />}
+                      {hud.planningMode ? (lang === 'uz' ? 'Hujum rejasini boshlash' : 'Launch Plan') : (lang === 'uz' ? 'Hujum rejasi' : 'Attack Plan')}
+                    </button>
+                  </div>
+
+                  {hud.arrowsCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        engine.clearArrows();
+                        setShowEmpireMenu(false);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-rose-300 hover:bg-white/10 cursor-pointer text-left"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {lang === 'uz' ? `Reja strelkalarini o'chirish (${hud.arrowsCount})` : `Clear arrows (${hud.arrowsCount})`}
+                    </button>
+                  )}
+
+                  {room && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleCopyRoomLink();
+                        setShowEmpireMenu(false);
+                      }}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-mono font-bold text-sky-200 bg-sky-500/15 hover:bg-sky-500/25 cursor-pointer text-left"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Users className="w-3.5 h-3.5 text-emerald-300" />
+                        {room.code} ({room.players.length})
+                      </span>
+                      {copiedCode ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5 opacity-80" />}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowFactory(true);
+                      setShowEmpireMenu(false);
+                    }}
+                    className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-amber-300 hover:bg-white/10 cursor-pointer text-left"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    {lang === 'uz' ? 'Zavod / Ishlab chiqarish' : 'Factory Production'}
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -628,6 +1033,35 @@ export default function App() {
                     <Bot className="w-3.5 h-3.5" />
                     {t.autoAiBtn}: {hud.autoGeneralOn ? 'ON' : 'OFF'}
                   </button>
+
+                  {hud.mode === 'sandbox' && (
+                    <>
+                      <div className="h-px bg-white/10 my-0.5" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          engine.toggleSandboxBrush();
+                          setShowEmpireMenu(false);
+                        }}
+                        className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-emerald-200 hover:bg-white/10 cursor-pointer text-left"
+                      >
+                        <Brush className="w-3.5 h-3.5" />
+                        {t.sandboxBrush}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          engine.spawnSandboxRival();
+                          setShowEmpireMenu(false);
+                        }}
+                        className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-rose-200 hover:bg-white/10 cursor-pointer text-left"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        {t.sandboxSpawnRival}
+                      </button>
+                    </>
+                  )}
+
                   {hud.replayCount > 1 && (
                     <button
                       type="button"
@@ -670,86 +1104,27 @@ export default function App() {
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => (hud.planningMode ? engine.executePlannedArrows() : engine.togglePlanningMode())}
-              className={`hud-panel h-9 px-2.5 rounded-xl flex items-center gap-1 text-[11px] font-extrabold transition-colors cursor-pointer ${
-                hud.planningMode
-                  ? 'bg-amber-400 text-[#1b1236] ring-2 ring-amber-200'
-                  : 'text-amber-200 hover:bg-white/15'
-              }`}
-              title={hud.planningMode ? t.planStop : t.planArrows}
-            >
-              {hud.planningMode ? <Play className="w-3.5 h-3.5 fill-current" /> : <PenTool className="w-3.5 h-3.5" />}
-              <span className="hidden sm:inline">{hud.planningMode ? t.planStop : t.planArrows}</span>
-              {hud.arrowsCount > 0 && (
-                <span className="text-[9px] font-mono font-black px-1 rounded bg-black/25">
-                  {hud.arrowsCount}
-                </span>
-              )}
-            </button>
-            {hud.arrowsCount > 0 && (
-              <button
-                type="button"
-                onClick={() => engine.clearArrows()}
-                className="hud-panel h-9 w-9 rounded-xl flex items-center justify-center text-rose-300 hover:bg-white/15 transition-colors cursor-pointer"
-                title="Clear arrows"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-              </button>
+            {hud.sandboxBrush && hud.mode === 'sandbox' && (
+              <div className="hud-panel h-9 px-1 rounded-xl flex items-center gap-0.5">
+                {(['land', 'water', 'city', 'fort'] as const).map((tool) => (
+                  <button
+                    key={tool}
+                    type="button"
+                    onClick={() => engine.setSandboxTool(tool)}
+                    className={`h-7 px-2 rounded-lg text-[10px] font-extrabold capitalize cursor-pointer ${
+                      hud.sandboxTool === tool ? 'bg-emerald-500 text-white' : 'text-slate-300 hover:bg-white/10'
+                    }`}
+                  >
+                    {tool}
+                  </button>
+                ))}
+              </div>
             )}
 
             {hud.satelliteTimer > 0 && (
               <div className="hud-panel h-9 px-2.5 rounded-xl flex items-center gap-1 text-[11px] font-mono font-black text-cyan-200 ring-1 ring-cyan-300/60">
                 🛰 {Math.ceil(hud.satelliteTimer)}s
               </div>
-            )}
-
-            {hud.blockadedPortsCount > 0 && (
-              <div className="hud-panel h-9 px-2 rounded-xl hidden sm:flex items-center gap-1 text-[10px] font-bold text-rose-300 ring-1 ring-rose-400/50">
-                ⚓ {t.blockadeLabel}: {hud.blockadedPortsCount}
-              </div>
-            )}
-
-            {hud.mode === 'sandbox' && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => engine.toggleSandboxBrush()}
-                  className={`hud-panel h-9 px-2.5 rounded-xl flex items-center gap-1 text-[11px] font-extrabold transition-colors cursor-pointer ${
-                    hud.sandboxBrush
-                      ? 'bg-emerald-500 text-white ring-2 ring-emerald-200'
-                      : 'text-emerald-200 hover:bg-white/15'
-                  }`}
-                  title={t.sandboxBrush}
-                >
-                  <Brush className="w-3.5 h-3.5" />
-                </button>
-                {hud.sandboxBrush && (
-                  <div className="hud-panel h-9 px-1 rounded-xl flex items-center gap-0.5">
-                    {(['land', 'water', 'city', 'fort'] as const).map((tool) => (
-                      <button
-                        key={tool}
-                        type="button"
-                        onClick={() => engine.setSandboxTool(tool)}
-                        className={`h-7 px-2 rounded-lg text-[10px] font-extrabold capitalize cursor-pointer ${
-                          hud.sandboxTool === tool ? 'bg-emerald-500 text-white' : 'text-slate-300 hover:bg-white/10'
-                        }`}
-                      >
-                        {tool}
-                      </button>
-                    ))}
-                  </div>
-                )}
-                <button
-                  type="button"
-                  onClick={() => engine.spawnSandboxRival()}
-                  className="hud-panel h-9 px-2.5 rounded-xl flex items-center gap-1 text-[11px] font-extrabold text-rose-200 hover:bg-white/15 transition-colors cursor-pointer"
-                  title={t.sandboxSpawnRival}
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                </button>
-              </>
             )}
           </div>
 
@@ -772,6 +1147,7 @@ export default function App() {
             onPropaganda={(id) => engine.runPropaganda(id)}
             onVassal={(id) => engine.makeVassal(id)}
             onUltimatum={(id) => engine.sendUltimatum(id)}
+            onSendTreaty={(id, kind) => engine.sendTreaty(id, kind)}
             onClose={() => {
               engine.selectedNationId = 0;
               engine.emitHud(true);
@@ -780,7 +1156,7 @@ export default function App() {
 
           {/* A5 Hover Attack Win-Chance Preview */}
           {hud.hoverPreview && !hud.activeTool && !hud.toast && (
-            <div className="fixed top-14 left-1/2 -translate-x-1/2 z-20 pointer-events-none hidden sm:flex">
+            <div className="fixed top-[98px] lg:top-[56px] left-1/2 -translate-x-1/2 z-20 pointer-events-none hidden sm:flex">
               <div className="hud-panel px-3 py-1 rounded-lg text-[11px] font-extrabold flex items-center gap-2">
                 <span className="text-white">{hud.hoverPreview.name}</span>
                 <span
@@ -822,7 +1198,7 @@ export default function App() {
 
           {/* Active Placement / Planning / Sandbox Helper or Toast */}
           {(activeToolDef || hud.toast || hud.planningMode || (hud.mode === 'sandbox' && !hud.sandboxFounded)) && (
-            <div className="fixed top-14 left-1/2 -translate-x-1/2 z-20 pointer-events-none">
+            <div className="fixed top-[98px] lg:top-[56px] left-1/2 -translate-x-1/2 z-20 pointer-events-none">
               <div
                 className="hud-panel px-3.5 py-1.5 rounded-xl text-xs sm:text-sm font-extrabold shadow-xl whitespace-nowrap"
                 style={{
@@ -889,18 +1265,41 @@ export default function App() {
             />
           )}
 
-          {/* Left News Feed */}
-          <NewsFeed items={hud.news} lang={lang} />
+          {/* Left News Feed (hidden on narrow mobile screens while NationInspector is open) */}
+          <div className={hud.selectedNation ? 'hidden sm:block' : ''}>
+            <NewsFeed items={hud.news} lang={lang} />
+          </div>
 
           {/* Quick Emotes & Countryball Speech Chat */}
           <EmoteChatBar lang={lang} onSend={(text) => engine.sendEmote(text)} />
+
+          {/* Top Resource & Arsenal Bar (Population, Gold, Oil, Iron, Stockpile) */}
+          {hud.phase === 'playing' && (
+            <TopResourceBar
+              hud={hud}
+              lang={lang}
+              onOpenFactory={() => setShowFactory(true)}
+            />
+          )}
 
           {/* Bottom Building & Weapon Dock */}
           <ActionDock
             hud={hud}
             lang={lang}
             onSelectTool={(tool) => engine.setActiveTool(tool)}
+            onOpenFactory={() => setShowFactory(true)}
           />
+
+          {showFactory && (
+            <FactoryProductionModal
+              hud={hud}
+              lang={lang}
+              onQueue={(unit) => engine.queueUnitProduction(unit)}
+              onCancelJob={(idx) => engine.cancelProductionJob(idx)}
+              onSetAutoFocus={(focus) => engine.setFactoryAutoFocus(focus)}
+              onClose={() => setShowFactory(false)}
+            />
+          )}
 
           {/* Bottom Player Troops / Attack Ratio / Gold HUD */}
           <BottomHud
@@ -938,17 +1337,83 @@ export default function App() {
             />
           )}
 
+          {/* Spectator Mode Banner (M6) */}
+          {hud.phase === 'spectating' && (
+            <div className="fixed top-14 left-1/2 -translate-x-1/2 z-30 pointer-events-auto">
+              <div className="hud-panel px-3.5 py-2 rounded-xl flex items-center gap-3 border border-indigo-400/45 shadow-xl">
+                <Eye className="w-4 h-4 text-sky-300 shrink-0" />
+                <span className="text-xs sm:text-sm font-black text-white">
+                  {lang === 'uz' ? 'Kuzatuvchi (Spectator) rejimi' : 'Spectator Mode'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleChangeCountry}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/30 hover:bg-rose-500/50 text-rose-100 text-xs font-extrabold cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  {lang === 'uz' ? 'Chiqish' : 'Exit'}
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Pause / Victory / Defeat Modal */}
           <EndModal
             hud={hud}
             lang={lang}
+            availableNations={hud.phase === 'defeat' ? engine.getAvailableAiNations() : []}
             onResume={() => engine.togglePause()}
             onRestart={handleRestart}
             onChangeCountry={handleChangeCountry}
             onOpenReplay={() => setShowReplay(true)}
+            onTakeOverNation={(id) => {
+              const ok = engine.takeOverNation(id);
+              if (ok) {
+                const nextNat = engine.getNationById(id);
+                if (nextNat && room) {
+                  const saved = loadPrefs();
+                  mpRef.current?.updateProfile({
+                    iso: nextNat.iso,
+                    name: saved.playerName || engine.playerName,
+                    color: nextNat.color,
+                    avatarId: saved.avatarId,
+                    avatarPhoto: saved.avatarPhoto,
+                    avatarFrame: saved.avatarFrame,
+                  });
+                }
+              }
+            }}
+            onSpectate={() => engine.enterSpectatorMode()}
+            onShareResult={() => {
+              const p = hud.player;
+              const nat = p ? engine.getNationById(p.id) : null;
+              const cName = nat ? (lang === 'uz' ? nat.nameUz : nat.name) : p?.iso || 'Worldball';
+              const shared = shareMatchResultInTelegram({
+                won: hud.phase === 'victory',
+                countryName: cName,
+                rank: p?.rank ?? 1,
+                peakPct: p?.peakPct ?? 0,
+                botUsername: tgStatus.botUsername,
+                lang,
+              });
+              if (!shared) {
+                const text =
+                  lang === 'uz'
+                    ? `Worldball Conquest'da ${cName} bilan #${p?.rank ?? 1}-o'rin (${(p?.peakPct ?? 0).toFixed(1)}%)!`
+                    : `Worldball Conquest: #${p?.rank ?? 1} as ${cName} (${(p?.peakPct ?? 0).toFixed(1)}%)!`;
+                void navigator.clipboard?.writeText(`${text} ${window.location.origin}`).catch(() => {});
+                engine.showToast(lang === 'uz' ? 'Natija nusxalandi!' : 'Result copied!', '#38bdf8', 2);
+              }
+            }}
           />
         </>
       )}
+
+      {showLeaderboard && (
+        <GlobalLeaderboardModal lang={lang} onClose={() => setShowLeaderboard(false)} />
+      )}
+
+      {showAdmin && <AdminPanelModal lang={lang} onClose={() => setShowAdmin(false)} />}
     </div>
   );
 }

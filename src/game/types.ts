@@ -4,7 +4,7 @@ export type Difficulty = 'easy' | 'normal' | 'hard';
 
 export type GameMode = 'classic' | 'medieval' | 'sandbox';
 
-export type GamePhase = 'title' | 'playing' | 'paused' | 'victory' | 'defeat';
+export type GamePhase = 'title' | 'playing' | 'paused' | 'victory' | 'defeat' | 'spectating';
 
 export type MapPresetId = 'world' | 'central_asia' | 'europe' | 'asia';
 
@@ -74,10 +74,10 @@ export interface MapPreset {
 export const MAP_PRESETS: MapPreset[] = [
   {
     id: 'world',
-    lonMin: -170,
+    lonMin: -180,
     lonMax: 180,
-    latMin: -56,
-    latMax: 78,
+    latMin: -57,
+    latMax: 83,
     defaultIso: '860',
     label: { uz: 'Dunyo', en: 'World' },
   },
@@ -156,7 +156,7 @@ export const BUILDING_DEFS: BuildingDef[] = [
     instant: false,
     accent: '#fb923c',
     label: { uz: 'Shahar', en: 'City' },
-    desc: { uz: '+18K limit, +35% qo\'shin', en: '+18K cap, +35% regen' },
+    desc: { uz: '+650K aholi · +35 oltin/s · +18K limit', en: '+650K pop · +35 gold/s · +18K cap' },
   },
   {
     id: 'factory',
@@ -170,7 +170,7 @@ export const BUILDING_DEFS: BuildingDef[] = [
     instant: false,
     accent: '#facc15',
     label: { uz: 'Zavod', en: 'Factory' },
-    desc: { uz: '+140 oltin/s', en: '+140 gold/s' },
+    desc: { uz: '+145 oltin/s · +3 temir/s · texnika ishlab chiqaradi', en: '+145 gold/s · +3 iron/s · builds units' },
   },
   {
     id: 'port',
@@ -184,7 +184,7 @@ export const BUILDING_DEFS: BuildingDef[] = [
     instant: false,
     accent: '#38bdf8',
     label: { uz: 'Port', en: 'Port' },
-    desc: { uz: 'Sohil · +110 oltin/s', en: 'Coast · +110 gold/s' },
+    desc: { uz: 'Sohil · +115 oltin/s · +2 neft/s · kemasozlik', en: 'Coast · +115 gold/s · +2 oil/s · shipyard' },
   },
   {
     id: 'fort',
@@ -198,7 +198,7 @@ export const BUILDING_DEFS: BuildingDef[] = [
     instant: false,
     accent: '#f87171',
     label: { uz: "Qal'a", en: 'Fort' },
-    desc: { uz: 'Chegara himoyasi -45%', en: 'Border defense -45%' },
+    desc: { uz: 'Chegarada dushmanga +75% himoya beradi', en: '+75% border defense against attacks' },
   },
   {
     id: 'sam',
@@ -212,7 +212,7 @@ export const BUILDING_DEFS: BuildingDef[] = [
     instant: false,
     accent: '#a78bfa',
     label: { uz: 'SAM', en: 'SAM' },
-    desc: { uz: 'Raketani urib tushiradi', en: 'Intercepts missiles' },
+    desc: { uz: 'Dushman raketalarini havoda urib tushiradi', en: 'Auto-intercepts enemy missiles' },
   },
   {
     id: 'tank',
@@ -698,11 +698,37 @@ export interface HudSnapshot {
   satelliteTimer: number;
   capturedLeader: CapturedLeaderEvent | null;
   ownedMines: { oil: number; gold: number; iron: number };
+  resources?: {
+    population: number;
+    oil: number;
+    oilRate: number;
+    iron: number;
+    ironRate: number;
+  };
+  stockpile?: Record<'tank' | 'jet' | 'warship' | 'submarine' | 'paratrooper', number>;
+  activeUnits?: Record<'tank' | 'jet' | 'warship' | 'submarine' | 'paratrooper', number>;
+  factoryQueue?: Array<{
+    unit: 'tank' | 'jet' | 'warship' | 'submarine' | 'paratrooper';
+    progress: number;
+    duration: number;
+  }>;
+  factoryAutoFocus?: 'off' | 'tank' | 'jet' | 'warship' | 'submarine' | 'paratrooper';
+  incomeBreakdown?: {
+    base: number;
+    tiles: number;
+    cities: number;
+    factories: number;
+    ports: number;
+    mines: number;
+    diplomacy: number;
+    total: number;
+  };
   trainsCount: number;
   bridgesCount: number;
   sandboxTool: SandboxBrushTool;
   customMotto: string;
-  aiVoiceOn: boolean;
+  musicEnabled?: boolean;
+  nightMode?: boolean;
   autoGeneralOn: boolean;
   hasSave: boolean;
   blockadedPortsCount: number;
@@ -715,6 +741,23 @@ export interface HudSnapshot {
   equippedHat: string;
   equippedAura: string;
   unlockedCosmetics: string[];
+  chokepoints?: Array<{
+    id: string;
+    name: Record<Lang, string>;
+    gx: number;
+    gy: number;
+    ownerId: number;
+    ownerIso: string;
+    bonusGold: number;
+  }>;
+  matchStats?: {
+    unitsBuilt: number;
+    battlesWon: number;
+    goldEarned: number;
+    feruzaEarned: number;
+    feruzaBreakdown: string[];
+    mvpLabel: string;
+  };
   player: {
     id: number;
     iso: string;

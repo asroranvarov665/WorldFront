@@ -4,7 +4,6 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import express from 'express';
-import { GoogleGenAI } from '@google/genai';
 import { WebSocket, WebSocketServer } from 'ws';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -44,6 +43,9 @@ interface TelegramLeaderboardEntry {
   userId: number;
   name: string;
   username?: string;
+  avatarId?: string;
+  avatarFrame?: string;
+  level?: number;
   wins: number;
   matches: number;
   bestWorldPct: number;
@@ -52,6 +54,45 @@ interface TelegramLeaderboardEntry {
 }
 
 const tgLeaderboard = new Map<number, TelegramLeaderboardEntry>();
+const TELEGRAM_GROUP_CHAT_ID = (process.env.TELEGRAM_GROUP_CHAT_ID || '').trim();
+const ADMIN_PASSCODE_ENV = (process.env.ADMIN_PASSCODE || '').trim();
+let claimedAdminHash: { salt: string; hashHex: string } | null = null;
+const adminSessions = new Map<string, number>();
+let globalSpeedLock = false;
+
+function hashPasscode(pass: string, saltHex?: string): { salt: string; hashHex: string } {
+  const salt = saltHex || crypto.randomBytes(16).toString('hex');
+  const hashHex = crypto.scryptSync(pass, salt, 32).toString('hex');
+  return { salt, hashHex };
+}
+
+function verifyAdminPasscode(pass: string): boolean {
+  if (!pass || typeof pass !== 'string' || pass.length > 128) return false;
+  if (ADMIN_PASSCODE_ENV) {
+    return safeEqualText(pass, ADMIN_PASSCODE_ENV);
+  }
+  if (claimedAdminHash) {
+    const candidate = hashPasscode(pass, claimedAdminHash.salt);
+    return safeEqualText(candidate.hashHex, claimedAdminHash.hashHex);
+  }
+  return false;
+}
+
+function requireAdminToken(req: express.Request, res: express.Response): boolean {
+  const auth = req.get('authorization') || '';
+  const match = /^Bearer\s+([a-fA-F0-9]{64})$/.exec(auth);
+  if (!match) {
+    res.status(401).json({ ok: false, error: 'Unauthorized' });
+    return false;
+  }
+  const expiresAt = adminSessions.get(match[1]);
+  if (!expiresAt || expiresAt < Date.now()) {
+    adminSessions.delete(match[1]);
+    res.status(401).json({ ok: false, error: 'Session expired' });
+    return false;
+  }
+  return true;
+}
 
 function safeEqualText(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
@@ -208,9 +249,12 @@ function createQuickRoomFromBot(creatorName: string): Room {
     status: 'lobby',
     mapId: 'world',
     difficulty: 'normal',
+    gameMode: 'classic',
+    scenario: 'modern',
     seed: Math.floor(Math.random() * 1_000_000_000),
     seq: 0,
     createdAt: now,
+    speedLocked: false,
     players: new Map(),
     cleanupTimer: setTimeout(() => {
       const current = rooms.get(code);
@@ -363,7 +407,7 @@ async function startTelegramPolling() {
         `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates?timeout=25&offset=${offset}&allowed_updates=${encodeURIComponent(JSON.stringify(['message', 'callback_query']))}`
       );
       if (!res.ok) {
-        await new Promise((r) => setTimeout(r, 4000));
+        await new Promise((r) => setTimeout(r, res.status === 409 ? 6000 : 4000));
         continue;
       }
       const data = (await res.json()) as { ok?: boolean; result?: Array<Record<string, unknown>> };
@@ -441,17 +485,6 @@ async function initTelegramBot() {
   void startTelegramPolling();
 }
 
-// Dedicated v1beta client for Gemini 3.8 TTS
-const audioAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    },
-  },
-});
-
 type MapPresetId = 'world' | 'central_asia' | 'europe' | 'asia';
 type Difficulty = 'easy' | 'normal' | 'hard';
 
@@ -498,6 +531,70 @@ function cleanAvatarPhoto(raw: unknown): string {
   }
 }
 
+const VALID_FRAME_IDS = new Set([
+  'default',
+  'bronze',
+  'gold',
+  'diamond',
+  'fire',
+  'turquoise',
+  'emerald',
+  'royal',
+]);
+const VALID_GAME_MODES = new Set(['classic', 'medieval', 'sandbox']);
+const VALID_SCENARIOS = new Set(['modern', '1400', '1914', 'grand_war']);
+const VALID_CHAT_BADGES = new Set(['', '💎', '⚡', '👑', '🔥', '🏆']);
+function cleanAvatarFrame(raw: unknown): string {
+  return typeof raw === 'string' && VALID_FRAME_IDS.has(raw) ? raw : 'default';
+}
+function cleanChatBadge(raw: unknown): string {
+  return typeof raw === 'string' && VALID_CHAT_BADGES.has(raw) ? raw : '';
+}
+function cleanAudioDataUrl(raw: unknown): string {
+  if (typeof raw !== 'string' || raw.length < 32 || raw.length > 175_000) return '';
+  if (/^data:audio\/(webm|ogg|mp4|mpeg|wav)(?:;codecs=[a-zA-Z0-9.,_-]+)?;base64,[A-Za-z0-9+/=]+$/.test(raw)) {
+    return raw;
+  }
+  return '';
+}
+
+const FREE_NATION_POOL = [
+  '860', '398', '792', '643', '840', '276', '250', '826', '380', '724',
+  '156', '392', '410', '356', '076', '032', '818', '682', '364', '804',
+  '616', '752', '795', '760', '368', '417', '762', '031', '268', '004',
+  '124', '036', '484', '528', '056', '756', '040', '203', '642', '300',
+  '620', '246', '578', '208', '372', '566', '710', '012', '504', '360',
+  '608', '764', '704', '458', '586', '050', '170', '604', '152', '862',
+];
+
+function pickUniqueIsoForRoom(room: Room, desiredIso: string, exceptPlayerId?: string): string | null {
+  const taken = new Set<string>();
+  for (const p of room.players.values()) {
+    if (p.id !== exceptPlayerId) taken.add(p.iso);
+  }
+  if (desiredIso && !taken.has(desiredIso)) return desiredIso;
+  const freePool = FREE_NATION_POOL.filter((iso) => !taken.has(iso));
+  if (freePool.length > 0) {
+    return freePool[Math.floor(Math.random() * freePool.length)];
+  }
+  return null;
+}
+
+function ensureUniqueRoomIsos(room: Room) {
+  const used = new Set<string>();
+  for (const p of room.players.values()) {
+    if (!used.has(p.iso)) {
+      used.add(p.iso);
+      continue;
+    }
+    const replacement = FREE_NATION_POOL.find((iso) => !used.has(iso));
+    if (replacement) {
+      p.iso = replacement;
+      used.add(replacement);
+    }
+  }
+}
+
 interface RoomPlayer {
   id: string;
   token: string;
@@ -506,6 +603,9 @@ interface RoomPlayer {
   color: string;
   avatarId: string;
   avatarPhoto: string;
+  avatarFrame: string;
+  title?: string;
+  chatBadge?: string;
   connected: boolean;
   joinedAt: number;
   lastSeen: number;
@@ -517,23 +617,59 @@ interface Room {
   status: 'lobby' | 'playing';
   mapId: MapPresetId;
   difficulty: Difficulty;
+  gameMode: 'classic' | 'medieval' | 'sandbox';
+  scenario: 'modern' | '1400' | '1914' | 'grand_war';
   seed: number;
   seq: number;
+  speedLocked: boolean;
   createdAt: number;
   players: Map<string, RoomPlayer>;
   cleanupTimer: ReturnType<typeof setTimeout> | null;
 }
 
+interface GlobalChatMessage {
+  id: string;
+  senderId: string;
+  name: string;
+  iso: string;
+  avatarId: string;
+  avatarPhoto: string;
+  avatarFrame: string;
+  title: string;
+  chatBadge: string;
+  kind: 'text' | 'voice';
+  text?: string;
+  audioDataUrl?: string;
+  durationSec?: number;
+  ts: number;
+}
+
+interface GlobalVoicePeer {
+  peerId: string;
+  name: string;
+  iso: string;
+  avatarId: string;
+  avatarPhoto: string;
+  avatarFrame: string;
+  speaking: boolean;
+}
+
 interface SocketMeta {
   playerId: string | null;
   roomCode: string | null;
+  globalPeerId: string;
+  inGlobalVoice: boolean;
   msgCount: number;
   windowStart: number;
+  lastGlobalPost: number;
 }
 
 const rooms = new Map<string, Room>();
 const socketMeta = new WeakMap<WebSocket, SocketMeta>();
 const roomSockets = new Map<string, Set<WebSocket>>();
+const globalSockets = new Set<WebSocket>();
+const globalVoicePeers = new Map<string, { ws: WebSocket; peer: GlobalVoicePeer }>();
+const globalChatHistory: GlobalChatMessage[] = [];
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -578,7 +714,10 @@ function serializeRoom(room: Room) {
     status: room.status,
     mapId: room.mapId,
     difficulty: room.difficulty,
+    gameMode: room.gameMode,
+    scenario: room.scenario,
     seed: room.seed,
+    speedLocked: Boolean(room.speedLocked || globalSpeedLock),
     players: Array.from(room.players.values()).map((p) => ({
       id: p.id,
       name: p.name,
@@ -586,9 +725,27 @@ function serializeRoom(room: Room) {
       color: p.color,
       avatarId: p.avatarId,
       avatarPhoto: p.avatarPhoto,
+      avatarFrame: p.avatarFrame,
+      title: p.title || '',
+      chatBadge: p.chatBadge || '',
       connected: p.connected,
     })),
   };
+}
+
+function broadcastGlobal(payload: unknown, except?: WebSocket) {
+  const encoded = JSON.stringify(payload);
+  for (const s of globalSockets) {
+    if (except && s === except) continue;
+    if (s.readyState === WebSocket.OPEN) {
+      s.send(encoded);
+    }
+  }
+}
+
+function broadcastGlobalVoicePeers() {
+  const peers = Array.from(globalVoicePeers.values()).map((v) => v.peer);
+  broadcastGlobal({ type: 'global:voice_peers', peers });
 }
 
 function sendJson(ws: WebSocket, payload: unknown) {
@@ -736,6 +893,28 @@ function sanitizeAction(raw: unknown): Record<string, unknown> | null {
   if (kind === 'shield') {
     return { kind: 'shield' };
   }
+  if (kind === 'treaty') {
+    const treatyKind =
+      obj.treatyKind === 'pact' || obj.treatyKind === 'break_pact' || obj.treatyKind === 'war'
+        ? obj.treatyKind
+        : 'peace';
+    return {
+      kind: 'treaty',
+      targetIso: cleanIso(obj.targetIso, ''),
+      treatyKind,
+    };
+  }
+  if (kind === 'resource_aid') {
+    const resKind = obj.resKind === 'oil' || obj.resKind === 'iron' ? obj.resKind : 'gold';
+    const amount = Math.round(Number(obj.amount));
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 5_000_000) return null;
+    return {
+      kind: 'resource_aid',
+      targetIso: cleanIso(obj.targetIso, ''),
+      resKind,
+      amount,
+    };
+  }
   if (kind === 'chat') {
     const text = cleanText(obj.text, 120, '');
     if (!text) return null;
@@ -791,6 +970,37 @@ async function startServer() {
     res.json({ ok: true, user: verified });
   });
 
+  // Server-side Telegram channel subscription check for @FuizStudioGames
+  app.post('/api/telegram/check-subscription', async (req, res) => {
+    if (!TELEGRAM_BOT_TOKEN) {
+      res.json({ ok: true, subscribed: false, verified: false, reason: 'bot_unconfigured' });
+      return;
+    }
+    const verified = verifyTelegramInitData(req.body?.initData);
+    if (!verified) {
+      res.status(401).json({ ok: false, subscribed: false, verified: false, reason: 'invalid_init_data' });
+      return;
+    }
+    const channelId = '@FuizStudioGames';
+    const data = await tgApiCall('getChatMember', {
+      chat_id: channelId,
+      user_id: verified.id,
+    });
+    if (!data || !data.ok || typeof data.result !== 'object' || data.result === null) {
+      // Bot may not be an admin in @FuizStudioGames yet; let client handle gracefully
+      res.json({ ok: true, subscribed: false, verified: false, reason: 'bot_cannot_verify' });
+      return;
+    }
+    const member = data.result as { status?: string; is_member?: boolean };
+    const status = typeof member.status === 'string' ? member.status : '';
+    const subscribed =
+      status === 'creator' ||
+      status === 'administrator' ||
+      status === 'member' ||
+      (status === 'restricted' && member.is_member === true);
+    res.json({ ok: true, subscribed, verified: true, reason: subscribed ? undefined : 'not_member' });
+  });
+
   // Verified score update endpoint for Telegram Mini App players
   app.post('/api/telegram/score', (req, res) => {
     const verified = verifyTelegramInitData(req.body?.initData);
@@ -803,10 +1013,14 @@ async function startServer() {
     const conquered = Math.min(50000, Math.max(0, Math.round(Number(req.body?.conquered) || 0)));
 
     const prev = tgLeaderboard.get(verified.id);
+    const level = Math.min(99, Math.max(1, Math.round(Number(req.body?.level) || prev?.level || 1)));
     const entry: TelegramLeaderboardEntry = {
       userId: verified.id,
       name: verified.firstName,
       username: verified.username,
+      avatarId: cleanAvatarId(req.body?.avatarId ?? prev?.avatarId),
+      avatarFrame: cleanAvatarFrame(req.body?.avatarFrame ?? prev?.avatarFrame),
+      level,
       wins: (prev?.wins || 0) + (won ? 1 : 0),
       matches: (prev?.matches || 0) + 1,
       bestWorldPct: Math.max(prev?.bestWorldPct || 0, worldPct),
@@ -815,6 +1029,156 @@ async function startServer() {
     };
     tgLeaderboard.set(verified.id, entry);
     res.json({ ok: true, entry });
+  });
+
+  // Public Global Top-50 Leaderboard (T3)
+  app.get('/api/telegram/leaderboard', (_req, res) => {
+    const entries = Array.from(tgLeaderboard.values())
+      .sort((a, b) => b.wins - a.wins || b.bestWorldPct - a.bestWorldPct)
+      .slice(0, 50)
+      .map((e, idx) => ({
+        rank: idx + 1,
+        name: e.name,
+        username: e.username,
+        avatarId: e.avatarId || 'emperor',
+        avatarFrame: e.avatarFrame || 'default',
+        level: e.level || 1,
+        wins: e.wins,
+        matches: e.matches,
+        bestWorldPct: Number(e.bestWorldPct.toFixed(1)),
+      }));
+    res.json({ entries });
+  });
+
+  // Admin Panel API (server-side verified passcode or one-time first-run claim)
+  app.get('/api/admin/status', (_req, res) => {
+    res.json({
+      configured: Boolean(ADMIN_PASSCODE_ENV || claimedAdminHash),
+      canClaim: !ADMIN_PASSCODE_ENV && !claimedAdminHash,
+      globalSpeedLock,
+    });
+  });
+
+  app.post('/api/admin/claim', (req, res) => {
+    if (ADMIN_PASSCODE_ENV || claimedAdminHash) {
+      res.status(409).json({ ok: false, error: 'Admin password already configured' });
+      return;
+    }
+    const pass = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    if (pass.length < 6 || pass.length > 128) {
+      res.status(400).json({ ok: false, error: 'Passcode must be 6-128 chars' });
+      return;
+    }
+    claimedAdminHash = hashPasscode(pass);
+    const token = crypto.randomBytes(32).toString('hex');
+    adminSessions.set(token, Date.now() + 6 * 3600_000);
+    res.json({ ok: true, token });
+  });
+
+  app.post('/api/admin/login', (req, res) => {
+    const pass = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    if (!verifyAdminPasscode(pass)) {
+      res.status(403).json({ ok: false, error: 'Invalid passcode' });
+      return;
+    }
+    const token = crypto.randomBytes(32).toString('hex');
+    adminSessions.set(token, Date.now() + 6 * 3600_000);
+    res.json({ ok: true, token });
+  });
+
+  app.get('/api/admin/rooms', (req, res) => {
+    if (!requireAdminToken(req, res)) return;
+    res.json({
+      globalSpeedLock,
+      rooms: Array.from(rooms.values()).map((r) => ({
+        code: r.code,
+        status: r.status,
+        mapId: r.mapId,
+        speedLocked: Boolean(r.speedLocked || globalSpeedLock),
+        players: Array.from(r.players.values()).map((p) => ({
+          id: p.id,
+          name: p.name,
+          iso: p.iso,
+          avatarId: p.avatarId,
+          avatarFrame: p.avatarFrame,
+          connected: p.connected,
+        })),
+      })),
+    });
+  });
+
+  app.post('/api/admin/speed-lock', (req, res) => {
+    if (!requireAdminToken(req, res)) return;
+    const locked = Boolean(req.body?.locked);
+    const roomCode = cleanCode(req.body?.roomCode);
+    if (roomCode && rooms.has(roomCode)) {
+      const r = rooms.get(roomCode)!;
+      r.speedLocked = locked;
+      broadcastRoomState(r);
+    } else {
+      globalSpeedLock = locked;
+      for (const r of rooms.values()) {
+        r.speedLocked = locked;
+        broadcastRoomState(r);
+      }
+    }
+    res.json({ ok: true, globalSpeedLock });
+  });
+
+  app.post('/api/admin/kick', (req, res) => {
+    if (!requireAdminToken(req, res)) return;
+    const roomCode = cleanCode(req.body?.roomCode);
+    const playerId = typeof req.body?.playerId === 'string' ? req.body.playerId : '';
+    const room = rooms.get(roomCode);
+    if (!room || !room.players.has(playerId)) {
+      res.status(404).json({ ok: false, error: 'Player not found' });
+      return;
+    }
+    const sockets = roomSockets.get(roomCode);
+    if (sockets) {
+      for (const ws of sockets) {
+        const m = socketMeta.get(ws);
+        if (m && m.playerId === playerId) {
+          sendJson(ws, { type: 'room:kicked', reason: 'Admin tomonidan chiqarildi' });
+          sockets.delete(ws);
+          m.roomCode = null;
+          m.playerId = null;
+          break;
+        }
+      }
+    }
+    room.players.delete(playerId);
+    if (room.hostId === playerId) {
+      const nextHost = Array.from(room.players.values())[0];
+      if (nextHost) room.hostId = nextHost.id;
+    }
+    broadcastRoomState(room);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/close-room', (req, res) => {
+    if (!requireAdminToken(req, res)) return;
+    const roomCode = cleanCode(req.body?.roomCode);
+    const room = rooms.get(roomCode);
+    if (!room) {
+      res.status(404).json({ ok: false, error: 'Room not found' });
+      return;
+    }
+    const sockets = roomSockets.get(roomCode);
+    if (sockets) {
+      for (const ws of sockets) {
+        sendJson(ws, { type: 'room:kicked', reason: 'Xona admin tomonidan yopildi' });
+        const m = socketMeta.get(ws);
+        if (m) {
+          m.roomCode = null;
+          m.playerId = null;
+        }
+      }
+      roomSockets.delete(roomCode);
+    }
+    if (room.cleanupTimer) clearTimeout(room.cleanupTimer);
+    rooms.delete(roomCode);
+    res.json({ ok: true });
   });
 
   // Verified Telegram webhook endpoint (requires configured secret token)
@@ -834,69 +1198,30 @@ async function startServer() {
     }
   });
 
-  // Server-side AI Voice Narration endpoint using Gemini 3.8 Flash Lite TTS
-  app.post('/api/tts', async (req, res) => {
-    try {
-      if (!process.env.GEMINI_API_KEY) {
-        res.status(503).json({ error: 'Voice service not configured' });
-        return;
-      }
-      const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
-      const text = rawText.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 180);
-      if (!text) {
-        res.status(400).json({ error: 'Missing text' });
-        return;
-      }
-      const voice = typeof req.body?.voice === 'string' && ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'].includes(req.body.voice)
-        ? req.body.voice
-        : 'Fenrir';
-      const lang = req.body?.lang === 'en' ? 'en-US' : 'uz-UZ';
-      const style = req.body?.lang === 'en'
-        ? 'Epic grand strategy commander announcer, confident and dramatic'
-        : 'Buyuk strategik o‘yin diktori, shijoatli va tantanali ovozda';
-
-      const interaction = await audioAi.interactions.create({
-        model: 'gemini-3.8-flash-lite-tts',
-        input: [
-          {
-            type: 'text',
-            text,
-            annotations: [{ type: 'speech_metadata', style }],
-          },
-        ],
-        response_format: { type: 'audio' },
-        generation_config: {
-          speech_config: [{ language: lang, voice }],
-        },
-        store: false,
-      });
-
-      const audio = interaction.output_audio;
-      if (!audio?.data) {
-        res.status(502).json({ error: 'Empty TTS audio response' });
-        return;
-      }
-      res.json({ audioBase64: audio.data, mimeType: audio.mime_type || 'audio/wav' });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'TTS failed';
-      console.error('TTS error:', msg);
-      res.status(502).json({ error: msg });
-    }
-  });
-
   const httpServer = http.createServer(app);
   const wss = new WebSocketServer({
     server: httpServer,
     path: '/ws',
-    maxPayload: 48 * 1024,
+    maxPayload: 220 * 1024,
   });
 
   wss.on('connection', (ws) => {
+    const globalPeerId = crypto.randomUUID();
     socketMeta.set(ws, {
       playerId: null,
       roomCode: null,
+      globalPeerId,
+      inGlobalVoice: false,
       msgCount: 0,
       windowStart: Date.now(),
+      lastGlobalPost: 0,
+    });
+    globalSockets.add(ws);
+    sendJson(ws, {
+      type: 'global:init',
+      selfGlobalId: globalPeerId,
+      messages: globalChatHistory.slice(-50),
+      peers: Array.from(globalVoicePeers.values()).map((v) => v.peer),
     });
 
     ws.on('message', (data) => {
@@ -925,6 +1250,94 @@ async function startServer() {
         return;
       }
 
+      // ── Global Chat (Text & Voice Messages) ──
+      if (type === 'global:chat' || type === 'global:voice') {
+        if (now - meta.lastGlobalPost < 900) return;
+        meta.lastGlobalPost = now;
+        const base = {
+          id: crypto.randomUUID(),
+          senderId: meta.globalPeerId,
+          name: cleanText(msg.name, 18, 'Commander'),
+          iso: cleanIso(msg.iso, '860'),
+          avatarId: cleanAvatarId(msg.avatarId),
+          avatarPhoto: cleanAvatarPhoto(msg.avatarPhoto),
+          avatarFrame: cleanAvatarFrame(msg.avatarFrame),
+          title: cleanText(msg.title, 22, ''),
+          chatBadge: cleanChatBadge(msg.chatBadge),
+          ts: now,
+        };
+        let entry: GlobalChatMessage | null = null;
+        if (type === 'global:chat') {
+          const text = cleanText(msg.text, 220, '');
+          if (!text) return;
+          entry = { ...base, kind: 'text', text };
+        } else {
+          const audioDataUrl = cleanAudioDataUrl(msg.audioDataUrl);
+          if (!audioDataUrl) {
+            sendJson(ws, { type: 'room:error', message: 'Ovozli xabar noto‘g‘ri yoki juda katta' });
+            return;
+          }
+          const durationSec = Math.min(15, Math.max(1, Math.round(Number(msg.durationSec) || 1)));
+          entry = { ...base, kind: 'voice', audioDataUrl, durationSec };
+        }
+        globalChatHistory.push(entry);
+        if (globalChatHistory.length > 60) {
+          globalChatHistory.splice(0, globalChatHistory.length - 60);
+        }
+        broadcastGlobal({ type: 'global:message', message: entry });
+        return;
+      }
+
+      // ── Global Live Voice Channel ──
+      if (type === 'global:join_voice') {
+        meta.inGlobalVoice = true;
+        globalVoicePeers.set(meta.globalPeerId, {
+          ws,
+          peer: {
+            peerId: meta.globalPeerId,
+            name: cleanText(msg.name, 18, 'Commander'),
+            iso: cleanIso(msg.iso, '860'),
+            avatarId: cleanAvatarId(msg.avatarId),
+            avatarPhoto: cleanAvatarPhoto(msg.avatarPhoto),
+            avatarFrame: cleanAvatarFrame(msg.avatarFrame),
+            speaking: false,
+          },
+        });
+        broadcastGlobalVoicePeers();
+        return;
+      }
+
+      if (type === 'global:leave_voice') {
+        meta.inGlobalVoice = false;
+        if (globalVoicePeers.delete(meta.globalPeerId)) {
+          broadcastGlobalVoicePeers();
+        }
+        return;
+      }
+
+      if (type === 'global:speaking') {
+        const entry = globalVoicePeers.get(meta.globalPeerId);
+        if (entry) {
+          entry.peer.speaking = Boolean(msg.speaking);
+          broadcastGlobalVoicePeers();
+        }
+        return;
+      }
+
+      if (type === 'global:rtc:offer' || type === 'global:rtc:answer' || type === 'global:rtc:ice') {
+        if (!meta.inGlobalVoice) return;
+        const targetId = typeof msg.targetPlayerId === 'string' ? msg.targetPlayerId : '';
+        const target = globalVoicePeers.get(targetId);
+        if (!target || targetId === meta.globalPeerId) return;
+        sendJson(target.ws, {
+          type,
+          fromPlayerId: meta.globalPeerId,
+          sdp: type === 'global:rtc:ice' ? undefined : msg.sdp,
+          candidate: type === 'global:rtc:ice' ? msg.candidate : undefined,
+        });
+        return;
+      }
+
       if (type === 'room:create') {
         removeSocketFromRoom(ws, true);
         const code = generateRoomCode();
@@ -937,6 +1350,15 @@ async function startServer() {
           ? (msg.difficulty as Difficulty)
           : 'normal';
 
+        const gameMode: 'classic' | 'medieval' | 'sandbox' = VALID_GAME_MODES.has(String(msg.gameMode))
+          ? (String(msg.gameMode) as 'classic' | 'medieval' | 'sandbox')
+          : 'classic';
+        const scenario: 'modern' | '1400' | '1914' | 'grand_war' = VALID_SCENARIOS.has(String(msg.scenario))
+          ? (String(msg.scenario) as 'modern' | '1400' | '1914' | 'grand_war')
+          : gameMode === 'medieval'
+            ? '1400'
+            : 'modern';
+
         const player: RoomPlayer = {
           id: playerId,
           token,
@@ -945,6 +1367,9 @@ async function startServer() {
           color: cleanColor(msg.color),
           avatarId: cleanAvatarId(msg.avatarId),
           avatarPhoto: cleanAvatarPhoto(msg.avatarPhoto),
+          avatarFrame: cleanAvatarFrame(msg.avatarFrame),
+          title: cleanText(msg.title, 22, ''),
+          chatBadge: cleanChatBadge(msg.chatBadge),
           connected: true,
           joinedAt: now,
           lastSeen: now,
@@ -956,8 +1381,11 @@ async function startServer() {
           status: 'lobby',
           mapId,
           difficulty,
+          gameMode,
+          scenario,
           seed: Math.floor(Math.random() * 1_000_000_000),
           seq: 0,
+          speedLocked: globalSpeedLock,
           createdAt: now,
           players: new Map([[playerId, player]]),
           cleanupTimer: null,
@@ -967,6 +1395,18 @@ async function startServer() {
         meta.roomCode = code;
         addSocketToRoom(code, ws);
         broadcastRoomState(room);
+
+        // M7: Optional auto-announcement to configured Telegram group
+        if (TELEGRAM_GROUP_CHAT_ID && TELEGRAM_BOT_TOKEN) {
+          const inviteUrl = buildLaunchUrl({ room: code });
+          void tgApiCall('sendMessage', {
+            chat_id: TELEGRAM_GROUP_CHAT_ID,
+            text: `⚔️ ${player.name} yangi jang xonasi ochdi!\n🔑 Xona kodi: ${code}`,
+            reply_markup: inviteUrl
+              ? { inline_keyboard: [[{ text: `🎮 Kirish (${code})`, url: inviteUrl }]] }
+              : undefined,
+          });
+        }
         return;
       }
 
@@ -982,7 +1422,7 @@ async function startServer() {
           room.cleanupTimer = null;
         }
 
-        // Reconnect support with player token
+        // Reconnect support with player token (ONLY if previous entry still exists and was disconnected)
         const token = typeof msg.token === 'string' ? msg.token : '';
         const existing = token
           ? Array.from(room.players.values()).find((p) => p.token === token)
@@ -1007,14 +1447,23 @@ async function startServer() {
 
         const playerId = crypto.randomUUID();
         const newToken = crypto.randomBytes(12).toString('hex');
+        const requestedIso = cleanIso(msg.iso, '860');
+        const assignedIso = pickUniqueIsoForRoom(room, requestedIso);
+        if (!assignedIso) {
+          sendJson(ws, { type: 'room:error', message: "Xonada bo'sh davlat qolmadi" });
+          return;
+        }
         const player: RoomPlayer = {
           id: playerId,
           token: newToken,
           name: cleanText(msg.name, 18, 'Commander'),
-          iso: cleanIso(msg.iso, '860'),
+          iso: assignedIso,
           color: cleanColor(msg.color),
           avatarId: cleanAvatarId(msg.avatarId),
           avatarPhoto: cleanAvatarPhoto(msg.avatarPhoto),
+          avatarFrame: cleanAvatarFrame(msg.avatarFrame),
+          title: cleanText(msg.title, 22, ''),
+          chatBadge: cleanChatBadge(msg.chatBadge),
           connected: true,
           joinedAt: now,
           lastSeen: now,
@@ -1024,6 +1473,12 @@ async function startServer() {
         meta.roomCode = code;
         addSocketToRoom(code, ws);
         broadcastRoomState(room);
+        if (assignedIso !== requestedIso) {
+          sendJson(ws, {
+            type: 'room:error',
+            message: `Tanlagan davlatingiz band edi — sizga boshqa bo'sh davlat berildi!`,
+          });
+        }
         return;
       }
 
@@ -1040,10 +1495,25 @@ async function startServer() {
 
       if (type === 'room:update_profile') {
         if (msg.name !== undefined) player.name = cleanText(msg.name, 18, player.name);
-        if (msg.iso !== undefined) player.iso = cleanIso(msg.iso, player.iso);
-        if (msg.color !== undefined) player.color = cleanColor(msg.color);
+        if (msg.iso !== undefined) {
+          const desired = cleanIso(msg.iso, player.iso);
+          const takenByOther = Array.from(room.players.values()).some(
+            (p) => p.id !== player.id && p.iso === desired
+          );
+          if (!takenByOther) {
+            player.iso = desired;
+            if (msg.color !== undefined) player.color = cleanColor(msg.color);
+          } else {
+            sendJson(ws, { type: 'room:error', message: 'Bu davlat band! Boshqa davlat tanlang.' });
+          }
+        } else if (msg.color !== undefined) {
+          player.color = cleanColor(msg.color);
+        }
         if (msg.avatarId !== undefined) player.avatarId = cleanAvatarId(msg.avatarId);
         if (msg.avatarPhoto !== undefined) player.avatarPhoto = cleanAvatarPhoto(msg.avatarPhoto);
+        if (msg.avatarFrame !== undefined) player.avatarFrame = cleanAvatarFrame(msg.avatarFrame);
+        if (msg.title !== undefined) player.title = cleanText(msg.title, 22, '');
+        if (msg.chatBadge !== undefined) player.chatBadge = cleanChatBadge(msg.chatBadge);
         player.lastSeen = now;
         broadcastRoomState(room);
         return;
@@ -1086,12 +1556,19 @@ async function startServer() {
         if (VALID_DIFFS.has(msg.difficulty as Difficulty)) {
           room.difficulty = msg.difficulty as Difficulty;
         }
+        if (VALID_GAME_MODES.has(String(msg.gameMode))) {
+          room.gameMode = String(msg.gameMode) as 'classic' | 'medieval' | 'sandbox';
+        }
+        if (VALID_SCENARIOS.has(String(msg.scenario))) {
+          room.scenario = String(msg.scenario) as 'modern' | '1400' | '1914' | 'grand_war';
+        }
         broadcastRoomState(room);
         return;
       }
 
       if (type === 'room:start') {
         if (room.hostId !== player.id) return;
+        ensureUniqueRoomIsos(room);
         room.status = 'playing';
         room.seed = Math.floor(Math.random() * 1_000_000_000);
         room.seq = 0;
@@ -1100,6 +1577,7 @@ async function startServer() {
       }
 
       if (type === 'room:action') {
+        if (room.status !== 'playing') return;
         const sanitized = sanitizeAction(msg.action);
         if (!sanitized) return;
         room.seq += 1;
@@ -1120,10 +1598,18 @@ async function startServer() {
     });
 
     ws.on('close', () => {
+      globalSockets.delete(ws);
+      if (globalVoicePeers.delete(globalPeerId)) {
+        broadcastGlobalVoicePeers();
+      }
       removeSocketFromRoom(ws, false);
     });
 
     ws.on('error', () => {
+      globalSockets.delete(ws);
+      if (globalVoicePeers.delete(globalPeerId)) {
+        broadcastGlobalVoicePeers();
+      }
       removeSocketFromRoom(ws, false);
     });
   });
@@ -1147,12 +1633,19 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Worldball Conquest server listening on http://0.0.0.0:${PORT}`);
-    void initTelegramBot();
+    setTimeout(() => {
+      if (!pollingStopped) void initTelegramBot();
+    }, 1500);
   });
 
-  process.on('SIGTERM', () => {
+  const shutdown = () => {
     pollingStopped = true;
-  });
+    wss.close();
+    httpServer.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1500).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 startServer().catch((err) => {

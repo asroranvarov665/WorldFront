@@ -1,4 +1,5 @@
-import { Difficulty, MapPresetId } from './types';
+import { ScenarioId } from './content';
+import { Difficulty, GameMode, MapPresetId } from './types';
 
 export interface RoomPlayerInfo {
   id: string;
@@ -7,6 +8,9 @@ export interface RoomPlayerInfo {
   color: string;
   avatarId?: string;
   avatarPhoto?: string;
+  avatarFrame?: string;
+  title?: string;
+  chatBadge?: string;
   connected: boolean;
 }
 
@@ -16,8 +20,38 @@ export interface RoomState {
   status: 'lobby' | 'playing';
   mapId: MapPresetId;
   difficulty: Difficulty;
+  gameMode: GameMode;
+  scenario: ScenarioId;
   seed: number;
+  speedLocked?: boolean;
   players: RoomPlayerInfo[];
+}
+
+export interface GlobalChatMessage {
+  id: string;
+  senderId: string;
+  name: string;
+  iso: string;
+  avatarId: string;
+  avatarPhoto: string;
+  avatarFrame: string;
+  title: string;
+  chatBadge: string;
+  kind: 'text' | 'voice';
+  text?: string;
+  audioDataUrl?: string;
+  durationSec?: number;
+  ts: number;
+}
+
+export interface GlobalVoicePeer {
+  peerId: string;
+  name: string;
+  iso: string;
+  avatarId: string;
+  avatarPhoto: string;
+  avatarFrame: string;
+  speaking: boolean;
 }
 
 export type GameSyncAction =
@@ -25,6 +59,8 @@ export type GameSyncAction =
   | { kind: 'build'; type: string; gx: number; gy: number }
   | { kind: 'ally'; targetIso: string }
   | { kind: 'aid'; targetIso: string; aidKind: 'troops' | 'gold'; amount: number }
+  | { kind: 'resource_aid'; targetIso: string; resKind: 'gold' | 'oil' | 'iron'; amount: number }
+  | { kind: 'treaty'; targetIso: string; treatyKind: 'peace' | 'pact' | 'break_pact' | 'war' }
   | { kind: 'joint_attack'; allyIso: string; targetIso: string }
   | { kind: 'shield' }
   | { kind: 'chat'; text: string };
@@ -50,6 +86,16 @@ export interface MultiplayerCallbacks {
     candidate?: RTCIceCandidateInit;
   }) => void;
   onSpeaking?: (playerId: string, speaking: boolean) => void;
+  onGlobalInit?: (selfGlobalId: string, messages: GlobalChatMessage[], peers: GlobalVoicePeer[]) => void;
+  onGlobalMessage?: (message: GlobalChatMessage) => void;
+  onGlobalVoicePeers?: (peers: GlobalVoicePeer[]) => void;
+  onGlobalVoiceSignal?: (signal: {
+    type: 'rtc:offer' | 'rtc:answer' | 'rtc:ice';
+    fromPlayerId: string;
+    sdp?: RTCSessionDescriptionInit;
+    candidate?: RTCIceCandidateInit;
+  }) => void;
+  onKicked?: (reason: string) => void;
   onError?: (message: string) => void;
 }
 
@@ -211,8 +257,52 @@ export class MultiplayerClient {
       });
       return;
     }
+    if (type === 'room:kicked') {
+      const code = this.currentRoom?.code || this.lastJoinCode || '';
+      if (code) this.clearToken(code);
+      this.lastJoinCode = null;
+      this.currentRoom = null;
+      this.selfId = '';
+      this.cb.onRoomState?.(null, '');
+      this.cb.onKicked?.(String(data.reason || 'Removed by admin'));
+      return;
+    }
+    if (type === 'global:init') {
+      this.cb.onGlobalInit?.(
+        String(data.selfGlobalId || ''),
+        Array.isArray(data.messages) ? (data.messages as GlobalChatMessage[]) : [],
+        Array.isArray(data.peers) ? (data.peers as GlobalVoicePeer[]) : []
+      );
+      return;
+    }
+    if (type === 'global:message' && data.message) {
+      this.cb.onGlobalMessage?.(data.message as GlobalChatMessage);
+      return;
+    }
+    if (type === 'global:voice_peers') {
+      this.cb.onGlobalVoicePeers?.(Array.isArray(data.peers) ? (data.peers as GlobalVoicePeer[]) : []);
+      return;
+    }
+    if (type === 'global:rtc:offer' || type === 'global:rtc:answer' || type === 'global:rtc:ice') {
+      const mapped = type.replace('global:', '') as 'rtc:offer' | 'rtc:answer' | 'rtc:ice';
+      this.cb.onGlobalVoiceSignal?.({
+        type: mapped,
+        fromPlayerId: String(data.fromPlayerId || ''),
+        sdp: data.sdp as RTCSessionDescriptionInit | undefined,
+        candidate: data.candidate as RTCIceCandidateInit | undefined,
+      });
+      return;
+    }
     if (type === 'room:error') {
       this.cb.onError?.(String(data.message || 'Room error'));
+    }
+  }
+
+  private clearToken(code: string) {
+    try {
+      sessionStorage.removeItem(`${TOKEN_STORAGE_PREFIX}${code}`);
+    } catch {
+      // ignore
     }
   }
 
@@ -237,9 +327,14 @@ export class MultiplayerClient {
     iso: string;
     mapId: MapPresetId;
     difficulty: Difficulty;
+    gameMode?: GameMode;
+    scenario?: ScenarioId;
     color: string;
     avatarId?: string;
     avatarPhoto?: string;
+    avatarFrame?: string;
+    title?: string;
+    chatBadge?: string;
   }) {
     this.send({ type: 'room:create', ...opts });
   }
@@ -251,6 +346,9 @@ export class MultiplayerClient {
     color: string;
     avatarId?: string;
     avatarPhoto?: string;
+    avatarFrame?: string;
+    title?: string;
+    chatBadge?: string;
   }) {
     const code = opts.code.toUpperCase().trim();
     const token = this.getToken(code);
@@ -263,14 +361,17 @@ export class MultiplayerClient {
     color?: string;
     avatarId?: string;
     avatarPhoto?: string;
+    avatarFrame?: string;
+    title?: string;
+    chatBadge?: string;
   }) {
     if (!this.currentRoom) return;
     this.send({ type: 'room:update_profile', ...opts });
   }
 
-  setMap(mapId: MapPresetId, difficulty: Difficulty) {
+  setMap(mapId: MapPresetId, difficulty: Difficulty, gameMode?: GameMode, scenario?: ScenarioId) {
     if (!this.currentRoom) return;
-    this.send({ type: 'room:set_map', mapId, difficulty });
+    this.send({ type: 'room:set_map', mapId, difficulty, gameMode, scenario });
   }
 
   startMatch() {
@@ -279,6 +380,8 @@ export class MultiplayerClient {
   }
 
   leaveRoom() {
+    const code = this.currentRoom?.code || this.lastJoinCode || '';
+    if (code) this.clearToken(code);
     this.lastJoinCode = null;
     if (this.connected) {
       this.send({ type: 'room:leave' });
@@ -305,5 +408,61 @@ export class MultiplayerClient {
   sendSpeaking(speaking: boolean) {
     if (!this.currentRoom) return;
     this.send({ type: 'rtc:speaking', speaking });
+  }
+
+  sendGlobalChat(opts: {
+    text: string;
+    name: string;
+    iso: string;
+    avatarId: string;
+    avatarPhoto: string;
+    avatarFrame: string;
+    title: string;
+    chatBadge: string;
+  }) {
+    this.send({ type: 'global:chat', ...opts });
+  }
+
+  sendGlobalVoice(opts: {
+    audioDataUrl: string;
+    durationSec: number;
+    name: string;
+    iso: string;
+    avatarId: string;
+    avatarPhoto: string;
+    avatarFrame: string;
+    title: string;
+    chatBadge: string;
+  }) {
+    this.send({ type: 'global:voice', ...opts });
+  }
+
+  joinGlobalVoice(opts: {
+    name: string;
+    iso: string;
+    avatarId: string;
+    avatarPhoto: string;
+    avatarFrame: string;
+  }) {
+    this.send({ type: 'global:join_voice', ...opts });
+  }
+
+  leaveGlobalVoice() {
+    if (!this.connected) return;
+    this.send({ type: 'global:leave_voice' });
+  }
+
+  sendGlobalSpeaking(speaking: boolean) {
+    if (!this.connected) return;
+    this.send({ type: 'global:speaking', speaking });
+  }
+
+  sendGlobalVoiceSignal(
+    type: 'rtc:offer' | 'rtc:answer' | 'rtc:ice',
+    targetPlayerId: string,
+    payload: { sdp?: RTCSessionDescriptionInit; candidate?: RTCIceCandidateInit }
+  ) {
+    if (!this.connected) return;
+    this.send({ type: `global:${type}`, targetPlayerId, ...payload });
   }
 }

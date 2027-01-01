@@ -27,7 +27,7 @@ export function EmoteChatBar({ lang, onSend }: EmoteChatBarProps) {
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="fixed right-3 bottom-[80px] sm:bottom-[82px] z-20 hud-panel h-9 px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-extrabold text-sky-200 hover:bg-white/15 cursor-pointer pointer-events-auto"
+        className="fixed right-2.5 sm:right-3 bottom-[188px] sm:bottom-[82px] z-20 hud-panel h-9 px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-extrabold text-sky-200 hover:bg-white/15 cursor-pointer pointer-events-auto"
         title={t.emoteBtn}
       >
         <MessageCircle className="w-4 h-4 text-amber-300" />
@@ -37,7 +37,7 @@ export function EmoteChatBar({ lang, onSend }: EmoteChatBarProps) {
   }
 
   return (
-    <div className="fixed right-3 bottom-[80px] sm:bottom-[82px] z-25 w-[235px] hud-panel rounded-xl p-2 pointer-events-auto animate-pop-in space-y-1.5">
+    <div className="fixed right-2.5 sm:right-3 bottom-[188px] sm:bottom-[82px] z-25 w-[235px] hud-panel rounded-xl p-2 pointer-events-auto animate-pop-in space-y-1.5">
       <div className="flex items-center justify-between gap-1">
         <div className="flex items-center gap-1">
           {EMOTES.map((em) => (

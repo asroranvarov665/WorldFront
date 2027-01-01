@@ -1,6 +1,11 @@
 import { useRef, useState } from 'react';
-import { Camera, Check, Trash2, User, X } from 'lucide-react';
-import { CUSTOM_AVATARS, compressPhotoFileToDataUrl } from '../game/avatars';
+import { Award, Camera, Check, Lock, Trash2, User, X } from 'lucide-react';
+import {
+  AVATAR_FRAMES,
+  CUSTOM_AVATARS,
+  compressPhotoFileToDataUrl,
+  getLevelInfo,
+} from '../game/avatars';
 import { Lang } from '../game/types';
 import { PlayerAvatar } from './PlayerAvatar';
 
@@ -9,7 +14,13 @@ interface ProfileModalProps {
   name: string;
   avatarId: string;
   avatarPhoto: string;
-  onSave: (next: { name: string; avatarId: string; avatarPhoto: string }) => void;
+  avatarFrame: string;
+  wins: number;
+  xp: number;
+  feruza?: number;
+  ownedShopItems?: string[];
+  activeTitle?: string;
+  onSave: (next: { name: string; avatarId: string; avatarPhoto: string; avatarFrame: string }) => void;
   onClose: () => void;
 }
 
@@ -18,14 +29,22 @@ export function ProfileModal({
   name: initialName,
   avatarId: initialAvatarId,
   avatarPhoto: initialPhoto,
+  avatarFrame: initialFrame,
+  wins,
+  xp,
+  feruza = 0,
+  ownedShopItems = [],
+  activeTitle = '',
   onSave,
   onClose,
 }: ProfileModalProps) {
   const [name, setName] = useState(initialName || 'Commander');
   const [avatarId, setAvatarId] = useState(initialAvatarId || 'emperor');
   const [avatarPhoto, setAvatarPhoto] = useState(initialPhoto || '');
+  const [avatarFrame, setAvatarFrame] = useState(initialFrame || 'default');
   const [error, setError] = useState('');
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const lvl = getLevelInfo(xp, lang);
 
   const handleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -42,13 +61,13 @@ export function ProfileModal({
 
   const handleConfirm = () => {
     const cleanName = name.trim().slice(0, 16) || 'Commander';
-    onSave({ name: cleanName, avatarId, avatarPhoto });
+    onSave({ name: cleanName, avatarId, avatarPhoto, avatarFrame });
     onClose();
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/60 backdrop-blur-sm pointer-events-auto">
-      <div className="w-full max-w-[440px] hud-panel rounded-2xl p-4 sm:p-5 animate-pop-in max-h-[92vh] overflow-y-auto relative">
+      <div className="w-full max-w-[450px] hud-panel rounded-2xl p-4 sm:p-5 animate-pop-in max-h-[92vh] overflow-y-auto relative">
         <button
           type="button"
           onClick={onClose}
@@ -65,7 +84,7 @@ export function ProfileModal({
 
         {/* Live preview + Nickname + Photo upload */}
         <div className="mt-3 flex items-center gap-3 p-3 rounded-xl bg-[#120e30]/90 border border-indigo-400/25">
-          <PlayerAvatar avatarId={avatarId} avatarPhoto={avatarPhoto} size={64} />
+          <PlayerAvatar avatarId={avatarId} avatarPhoto={avatarPhoto} avatarFrame={avatarFrame} size={64} />
           <div className="flex-1 min-w-0 space-y-2">
             <input
               type="text"
@@ -106,9 +125,66 @@ export function ProfileModal({
           </div>
         </div>
 
+        {/* XP Level & Rank Progress (T1) */}
+        <div className="mt-2.5 p-2.5 rounded-xl bg-[#15113a]/90 border border-amber-400/25">
+          <div className="flex items-center justify-between text-[11px] font-extrabold">
+            <span className="flex items-center gap-1 text-amber-300">
+              <Award className="w-3.5 h-3.5" />
+              Lv.{lvl.level} — {activeTitle || lvl.rank}
+            </span>
+            <span className="font-mono text-teal-300">
+              💎 {feruza} · {wins} {lang === 'uz' ? "g'alaba" : 'wins'}
+            </span>
+          </div>
+          <div className="h-1.5 mt-1.5 bg-slate-900 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-amber-400 to-emerald-400"
+              style={{ width: `${lvl.progressPct}%` }}
+            />
+          </div>
+        </div>
+
+        {/* Unlockable Avatar Frames (T2) */}
+        <div className="mt-3 text-[11px] font-extrabold uppercase tracking-wider text-sky-200">
+          {lang === 'uz' ? 'Avatar ramkalari (g‘alaba bilan ochiladi)' : 'Avatar Frames (unlock via wins)'}
+        </div>
+        <div className="mt-1.5 grid grid-cols-5 gap-1.5">
+          {AVATAR_FRAMES.map((fr) => {
+            const ownedInShop = Boolean(fr.shopItemId && ownedShopItems.includes(fr.shopItemId));
+            const unlocked = wins >= fr.minWins || ownedInShop;
+            const active = avatarFrame === fr.id;
+            return (
+              <button
+                key={fr.id}
+                type="button"
+                disabled={!unlocked}
+                onClick={() => unlocked && setAvatarFrame(fr.id)}
+                className={`relative flex flex-col items-center p-1.5 rounded-xl border transition-all ${
+                  !unlocked
+                    ? 'bg-slate-900/60 border-slate-700/60 opacity-50 cursor-not-allowed'
+                    : active
+                      ? 'bg-sky-500/25 border-sky-300 ring-1 ring-sky-300 cursor-pointer'
+                      : 'bg-[#1a1542]/80 border-indigo-400/20 hover:bg-[#2a2361] cursor-pointer'
+                }`}
+              >
+                <PlayerAvatar avatarId={avatarId} avatarPhoto={avatarPhoto} avatarFrame={fr.id} size={30} />
+                <span className="mt-1 text-[9px] font-bold text-slate-200 truncate max-w-full">
+                  {fr.label[lang]}
+                </span>
+                {!unlocked && (
+                  <span className="text-[8px] font-mono text-amber-300 flex items-center gap-0.5">
+                    <Lock className="w-2 h-2" />
+                    {fr.minWins >= 999 ? '💎' : fr.minWins}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
         {/* 20 Custom Avatars Grid */}
         <div className="mt-3 text-[11px] font-extrabold uppercase tracking-wider text-amber-200">
-          {lang === 'uz' ? 'Yoki 20 ta maxsus avatardan tanlang' : 'Or pick 1 of 20 custom avatars'}
+          {lang === 'uz' ? '20 ta maxsus avatar' : '20 Custom Avatars'}
         </div>
         <div className="mt-2 grid grid-cols-5 gap-2">
           {CUSTOM_AVATARS.map((av) => {

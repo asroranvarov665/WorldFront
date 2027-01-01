@@ -37,58 +37,125 @@ function makeProjector(lonMin: number, lonMax: number, latMin: number, latMax: n
   };
 }
 
+function unwrapRing(ring: Ring, anchorLon: number): Ring {
+  if (ring.length === 0) return ring;
+  const out: Ring = [];
+  let prev = anchorLon;
+  for (let i = 0; i < ring.length; i++) {
+    let lon = ring[i][0];
+    const lat = ring[i][1];
+    while (lon - prev > 180) lon -= 360;
+    while (lon - prev < -180) lon += 360;
+    out.push([lon, lat]);
+    prev = lon;
+  }
+  return out;
+}
+
 function rasterizePolygon(
   grid: Uint16Array,
   nationId: number,
   rings: PolyRings,
   project: (lon: number, lat: number) => [number, number],
-  isGlobalWrap: boolean
+  isGlobalWrap: boolean,
+  regionCenterLon: number
 ) {
-  let minY = GRID_H;
-  let maxY = 0;
+  if (rings.length === 0 || rings[0].length < 3) return;
 
-  const projRings: Array<Array<[number, number]>> = rings.map((ring) => {
-    const out: Array<[number, number]> = [];
+  // Unwrap every ring continuously relative to the outer ring's first vertex
+  // so antimeridian-crossing countries (Russia, Fiji) never leave open edges
+  // that invert even-odd scanlines across the globe.
+  const unwrappedRings: Ring[] = rings.map((ring) => unwrapRing(ring, rings[0][0][0]));
+
+  // Find horizontal bounding range of the unwrapped polygon
+  let polyMinLon = Infinity;
+  let polyMaxLon = -Infinity;
+  for (const ring of unwrappedRings) {
     for (let i = 0; i < ring.length; i++) {
-      const [px, py] = project(ring[i][0], ring[i][1]);
-      if (py < minY) minY = py;
-      if (py > maxY) maxY = py;
-      out.push([px, py]);
+      const lon = ring[i][0];
+      if (lon < polyMinLon) polyMinLon = lon;
+      if (lon > polyMaxLon) polyMaxLon = lon;
     }
-    return out;
-  });
+  }
 
-  const yStart = Math.max(0, Math.floor(minY));
-  const yEnd = Math.min(GRID_H - 1, Math.ceil(maxY));
-
-  for (let y = yStart; y <= yEnd; y++) {
-    const scanY = y + 0.5;
-    const xs: number[] = [];
-
-    for (let r = 0; r < projRings.length; r++) {
-      const ring = projRings[r];
-      const len = ring.length;
-      for (let i = 0, j = len - 1; i < len; j = i++) {
-        const x1 = ring[i][0];
-        const y1 = ring[i][1];
-        const x2 = ring[j][0];
-        const y2 = ring[j][1];
-        if (isGlobalWrap && Math.abs(x2 - x1) > GRID_W * 0.45) continue;
-        if ((y1 <= scanY && y2 > scanY) || (y2 <= scanY && y1 > scanY)) {
-          const t = (scanY - y1) / (y2 - y1);
-          xs.push(x1 + t * (x2 - x1));
-        }
+  // Decide which ±360° longitudinal shifts can intersect the visible map
+  const shifts: number[] = [];
+  if (isGlobalWrap) {
+    for (const shift of [-360, 0, 360]) {
+      if (polyMaxLon + shift >= -185 && polyMinLon + shift <= 185) {
+        shifts.push(shift);
       }
     }
+    if (shifts.length === 0) shifts.push(0);
+  } else {
+    const polyMid = (polyMinLon + polyMaxLon) * 0.5;
+    let bestShift = 0;
+    let bestDist = Math.abs(polyMid - regionCenterLon);
+    for (const shift of [-360, 360]) {
+      const d = Math.abs(polyMid + shift - regionCenterLon);
+      if (d < bestDist) {
+        bestDist = d;
+        bestShift = shift;
+      }
+    }
+    shifts.push(bestShift);
+  }
 
-    if (xs.length < 2) continue;
-    xs.sort((a, b) => a - b);
-    const rowOff = y * GRID_W;
-    for (let k = 0; k + 1 < xs.length; k += 2) {
-      const xStart = Math.max(0, Math.floor(xs[k] + 0.5));
-      const xEnd = Math.min(GRID_W - 1, Math.floor(xs[k + 1] - 0.5));
-      for (let x = xStart; x <= xEnd; x++) {
-        grid[rowOff + x] = nationId;
+  for (const shift of shifts) {
+    let minY = GRID_H;
+    let maxY = 0;
+    let minX = GRID_W;
+    let maxX = 0;
+
+    const projRings: Array<Array<[number, number]>> = unwrappedRings.map((ring) => {
+      const out: Array<[number, number]> = [];
+      for (let i = 0; i < ring.length; i++) {
+        const [px, py] = project(ring[i][0] + shift, ring[i][1]);
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        out.push([px, py]);
+      }
+      return out;
+    });
+
+    if (maxX < 0 || minX >= GRID_W || maxY < 0 || minY >= GRID_H) continue;
+
+    const yStart = Math.max(0, Math.floor(minY));
+    const yEnd = Math.min(GRID_H - 1, Math.ceil(maxY));
+
+    for (let y = yStart; y <= yEnd; y++) {
+      const scanY = y + 0.5;
+      const xs: number[] = [];
+
+      for (let r = 0; r < projRings.length; r++) {
+        const ring = projRings[r];
+        const len = ring.length;
+        for (let i = 0, j = len - 1; i < len; j = i++) {
+          const x1 = ring[i][0];
+          const y1 = ring[i][1];
+          const x2 = ring[j][0];
+          const y2 = ring[j][1];
+          if ((y1 <= scanY && y2 > scanY) || (y2 <= scanY && y1 > scanY)) {
+            const t = (scanY - y1) / (y2 - y1);
+            xs.push(x1 + t * (x2 - x1));
+          }
+        }
+      }
+
+      if (xs.length < 2) continue;
+      xs.sort((a, b) => a - b);
+      const rowOff = y * GRID_W;
+      for (let k = 0; k + 1 < xs.length; k += 2) {
+        const rawStart = xs[k];
+        const rawEnd = xs[k + 1];
+        if (rawEnd < 0 || rawStart >= GRID_W) continue;
+        const xStart = Math.max(0, Math.floor(rawStart + 0.5));
+        const xEnd = Math.min(GRID_W - 1, Math.floor(rawEnd - 0.5));
+        for (let x = xStart; x <= xEnd; x++) {
+          grid[rowOff + x] = nationId;
+        }
       }
     }
   }
@@ -190,6 +257,7 @@ function buildMap(presetId: MapPresetId): WorldMapData {
   const preset = MAP_PRESETS.find((p) => p.id === presetId) || MAP_PRESETS[0];
   const project = makeProjector(preset.lonMin, preset.lonMax, preset.latMin, preset.latMax);
   const isGlobalWrap = presetId === 'world';
+  const regionCenterLon = (preset.lonMin + preset.lonMax) * 0.5;
 
   const topo = worldData as unknown as {
     type: 'Topology';
@@ -229,7 +297,7 @@ function buildMap(presetId: MapPresetId): WorldMapData {
   for (let i = 0; i < rawList.length; i++) {
     const id = i + 1;
     for (const poly of rawList[i].polys) {
-      rasterizePolygon(initialOwners, id, poly, project, isGlobalWrap);
+      rasterizePolygon(initialOwners, id, poly, project, isGlobalWrap, regionCenterLon);
     }
   }
   for (let i = 0; i < initialOwners.length; i++) {
@@ -293,8 +361,12 @@ function buildMap(presetId: MapPresetId): WorldMapData {
     if (oldId === 0) continue;
     const newId = remap[oldId];
     if (newId === 0) {
-      // Keep tiny clipped land as neutral land on regional maps instead of turning into water
+      // Keep tiny clipped land as neutral land on regional maps instead of turning into water holes
       initialOwners[i] = 0;
+      if (presetId !== 'world') {
+        landMask[i] = 1;
+        totalLandTiles++;
+      }
       continue;
     }
     initialOwners[i] = newId;
@@ -321,7 +393,8 @@ function buildMap(presetId: MapPresetId): WorldMapData {
         (y + 1 < GRID_H && !landMask[idx + GRID_W]);
       if (isCoast) {
         coastMask[idx] = 1;
-        nations[initialOwners[idx] - 1].coastalCount++;
+        const ownerIdx = initialOwners[idx];
+        if (ownerIdx > 0) nations[ownerIdx - 1].coastalCount++;
       }
     }
   }

@@ -20,12 +20,14 @@ import {
   Truck,
   Waves,
 } from 'lucide-react';
+import { PRODUCED_UNIT_SET, ProducedUnitId } from '../game/production';
 import { BUILDING_DEFS, BuildingType, HudSnapshot, Lang, UI_TEXT, formatShort } from '../game/types';
 
 interface ActionDockProps {
   hud: HudSnapshot;
   lang: Lang;
   onSelectTool: (tool: BuildingType) => void;
+  onOpenFactory?: () => void;
 }
 
 type DockTab = 'build' | 'army' | 'special';
@@ -49,6 +51,14 @@ const MEDIEVAL_LABELS: Partial<Record<BuildingType, Record<Lang, string>>> = {
   warship: { uz: 'Galiyon', en: 'Galleon' },
 };
 
+const SHORT_ROLE: Partial<Record<BuildingType, Record<Lang, string>>> = {
+  city: { uz: '+Aholi/+35', en: '+Pop/+35' },
+  factory: { uz: '+145/Zavod', en: '+145/Prod' },
+  port: { uz: '+115/+Neft', en: '+115/+Oil' },
+  fort: { uz: '+75%Himoya', en: '+75%Def' },
+  sam: { uz: 'RaketaQarshi', en: 'AntiMissile' },
+};
+
 const ICONS: Record<BuildingType, ComponentType<{ className?: string; style?: CSSProperties }>> = {
   city: Building2,
   factory: Factory,
@@ -68,9 +78,11 @@ const ICONS: Record<BuildingType, ComponentType<{ className?: string; style?: CS
   shield: Shield,
 };
 
-export function ActionDock({ hud, lang, onSelectTool }: ActionDockProps) {
+export function ActionDock({ hud, lang, onSelectTool, onOpenFactory }: ActionDockProps) {
   const [tab, setTab] = useState<DockTab>('build');
   const gold = hud.player?.gold ?? 0;
+  const stock = hud.stockpile;
+  const queueLen = hud.factoryQueue?.length ?? 0;
   const isMed = hud.mode === 'medieval';
   const t = UI_TEXT[lang];
 
@@ -81,7 +93,7 @@ export function ActionDock({ hud, lang, onSelectTool }: ActionDockProps) {
 
   return (
     <div className="fixed left-1/2 -translate-x-1/2 bottom-[84px] sm:bottom-[82px] z-20 pointer-events-auto flex flex-col items-center gap-1 max-w-[calc(100vw-12px)]">
-      {/* Compact 3-tab selector (A1: eliminates crowded scrolling bar) */}
+      {/* Compact 3-tab selector + Factory quick button */}
       <div className="hud-panel rounded-lg p-0.5 flex items-center gap-0.5">
         {(
           [
@@ -103,6 +115,34 @@ export function ActionDock({ hud, lang, onSelectTool }: ActionDockProps) {
             {item.label}
           </button>
         ))}
+        {onOpenFactory && (
+          <button
+            type="button"
+            onClick={onOpenFactory}
+            className="ml-0.5 px-2 py-0.5 rounded-md text-[10px] font-black bg-sky-500/25 hover:bg-sky-500/45 text-sky-100 border border-sky-400/35 flex items-center gap-1 cursor-pointer"
+            title={
+              isMed
+                ? lang === 'uz'
+                  ? 'Ustaxonada qo‘shin tayyorlash'
+                  : 'Workshop Production'
+                : lang === 'uz'
+                  ? 'Zavodda texnika ishlab chiqarish'
+                  : 'Factory Production'
+            }
+          >
+            <Factory className="w-3 h-3 text-amber-300" />
+            {isMed
+              ? lang === 'uz'
+                ? 'Ustaxona'
+                : 'Workshop'
+              : lang === 'uz'
+                ? 'Zavod'
+                : 'Factory'}
+            {queueLen > 0 && (
+              <span className="text-[9px] font-mono text-amber-300">({queueLen})</span>
+            )}
+          </button>
+        )}
       </div>
 
       {/* Clean category tool buttons */}
@@ -114,8 +154,10 @@ export function ActionDock({ hud, lang, onSelectTool }: ActionDockProps) {
               : isMed && def.id === 'jet'
                 ? Flame
                 : ICONS[def.id];
+          const isManufactured = PRODUCED_UNIT_SET.has(def.id);
+          const stockCount = isManufactured && stock ? stock[def.id as ProducedUnitId] ?? 0 : 0;
           const cost = hud.buildingCosts[def.id] ?? def.baseCost;
-          const canAfford = gold >= cost;
+          const canUse = isManufactured ? stockCount > 0 : gold >= cost;
           const active = hud.activeTool === def.id;
           const displayLabel = isMed && MEDIEVAL_LABELS[def.id] ? MEDIEVAL_LABELS[def.id]![lang] : def.label[lang];
           const count =
@@ -126,21 +168,28 @@ export function ActionDock({ hud, lang, onSelectTool }: ActionDockProps) {
             def.id === 'sam'
               ? hud.player?.buildings[def.id] ?? 0
               : 0;
+          const shortRole = SHORT_ROLE[def.id]?.[lang];
 
           return (
             <button
               key={def.id}
               type="button"
-              onClick={() => onSelectTool(def.id)}
-              title={`${displayLabel} (${def.hotkey.toUpperCase()})`}
-              className={`group relative flex flex-col items-center justify-center min-w-[52px] sm:min-w-[60px] px-1.5 py-1 rounded-lg transition-transform duration-150 cursor-pointer shrink-0 ${
+              onClick={() => {
+                if (isManufactured && stockCount <= 0 && onOpenFactory) {
+                  onOpenFactory();
+                  return;
+                }
+                onSelectTool(def.id);
+              }}
+              title={`${displayLabel} — ${def.desc[lang]} (${def.hotkey.toUpperCase()})`}
+              className={`group relative flex flex-col items-center justify-center min-w-[56px] sm:min-w-[66px] px-1.5 py-1 rounded-lg transition-transform duration-150 cursor-pointer shrink-0 ${
                 active
                   ? 'bg-indigo-500/45 ring-2 ring-amber-300 -translate-y-0.5'
-                  : canAfford
+                  : canUse
                     ? def.id === 'nuke'
                       ? 'bg-lime-950/80 hover:bg-lime-900/90 ring-1 ring-lime-400/40'
                       : 'bg-[#2a235e]/85 hover:bg-[#3a3180]/95'
-                    : 'bg-[#191538]/75 opacity-55 hover:opacity-80'
+                    : 'bg-[#191538]/75 opacity-65 hover:opacity-90'
               }`}
             >
               {count > 0 && (
@@ -149,16 +198,37 @@ export function ActionDock({ hud, lang, onSelectTool }: ActionDockProps) {
                 </span>
               )}
               <Icon className="w-4 h-4" style={{ color: def.accent }} />
-              <span className="text-[9px] font-extrabold text-white/90 leading-tight mt-0.5 truncate max-w-[56px]">
+              <span className="text-[9px] font-extrabold text-white/90 leading-tight mt-0.5 truncate max-w-[60px]">
                 {displayLabel}
               </span>
-              <span
-                className={`text-[8px] font-mono font-black tabular-nums leading-none mt-0.5 ${
-                  canAfford ? 'text-amber-200' : 'text-rose-300'
-                }`}
-              >
-                {formatShort(cost)}
-              </span>
+              {isManufactured ? (
+                <span
+                  className={`text-[8px] font-mono font-black tabular-nums leading-none mt-0.5 ${
+                    stockCount > 0 ? 'text-emerald-300' : 'text-amber-300'
+                  }`}
+                >
+                  {stockCount > 0
+                    ? `${lang === 'uz' ? 'Ombor' : 'Stock'}: ${stockCount}`
+                    : lang === 'uz'
+                      ? '+ Zavod'
+                      : '+ Build'}
+                </span>
+              ) : (
+                <>
+                  <span
+                    className={`text-[8px] font-mono font-black tabular-nums leading-none mt-0.5 ${
+                      canUse ? 'text-amber-200' : 'text-rose-300'
+                    }`}
+                  >
+                    {formatShort(cost)}
+                  </span>
+                  {shortRole && (
+                    <span className="text-[7px] font-bold text-sky-200/85 leading-none mt-0.5">
+                      {shortRole}
+                    </span>
+                  )}
+                </>
+              )}
             </button>
           );
         })}

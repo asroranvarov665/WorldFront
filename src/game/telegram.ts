@@ -195,6 +195,39 @@ export function shareRoomInTelegram(roomCode: string, botUsername: string | null
   return false;
 }
 
+export function shareMatchResultInTelegram(params: {
+  won: boolean;
+  countryName: string;
+  rank: number;
+  peakPct: number;
+  botUsername: string | null;
+  lang: Lang;
+}): boolean {
+  const tg = getTg();
+  const inviteUrl =
+    buildSafeBotUrl(params.botUsername) ||
+    `${window.location.origin}${window.location.pathname}`;
+  const text =
+    params.lang === 'uz'
+      ? params.won
+        ? `🏆 Worldball Conquest'da ${params.countryName} bilan G'ALABA qozondim! (#${params.rank}, eng ko'p hudud: ${params.peakPct.toFixed(1)}%) — sinab ko'ring!`
+        : `⚔️ Worldball Conquest'da ${params.countryName} bilan #${params.rank}-o'rinni oldim (${params.peakPct.toFixed(1)}%)! Kuch sinashing!`
+      : params.won
+        ? `🏆 I won Worldball Conquest as ${params.countryName}! (#${params.rank}, peak: ${params.peakPct.toFixed(1)}%) — challenge me!`
+        : `⚔️ I placed #${params.rank} as ${params.countryName} in Worldball Conquest (${params.peakPct.toFixed(1)}%)!`;
+  const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(inviteUrl)}&text=${encodeURIComponent(text)}`;
+
+  if (tg?.openTelegramLink) {
+    try {
+      tg.openTelegramLink(shareUrl);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export async function fetchTelegramStatus(): Promise<TelegramStatus> {
   try {
     const res = await fetch('/api/telegram/status');
@@ -235,6 +268,9 @@ export async function submitTelegramScore(params: {
   won: boolean;
   worldPct: number;
   conquered: number;
+  avatarId?: string;
+  avatarFrame?: string;
+  level?: number;
 }) {
   if (!params.initData) return;
   try {
@@ -247,3 +283,52 @@ export async function submitTelegramScore(params: {
     // non-blocking
   }
 }
+
+export const REQUIRED_CHANNEL_HANDLE = '@FuizStudioGames';
+export const REQUIRED_CHANNEL_URL = 'https://t.me/FuizStudioGames';
+
+export interface SubscriptionCheckResult {
+  ok: boolean;
+  subscribed: boolean;
+  verified: boolean;
+  reason?: string;
+}
+
+export function openRequiredChannel(): boolean {
+  const tg = getTg();
+  if (tg?.openTelegramLink) {
+    try {
+      tg.openTelegramLink(REQUIRED_CHANNEL_URL);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export async function checkChannelSubscription(initData: string): Promise<SubscriptionCheckResult> {
+  if (!initData) {
+    return { ok: false, subscribed: false, verified: false, reason: 'no_telegram_auth' };
+  }
+  try {
+    const res = await fetch('/api/telegram/check-subscription', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ initData }),
+    });
+    if (!res.ok) {
+      return { ok: false, subscribed: false, verified: false, reason: `http_${res.status}` };
+    }
+    const data = (await res.json()) as Partial<SubscriptionCheckResult>;
+    return {
+      ok: Boolean(data.ok),
+      subscribed: Boolean(data.subscribed),
+      verified: Boolean(data.verified),
+      reason: typeof data.reason === 'string' ? data.reason : undefined,
+    };
+  } catch {
+    return { ok: false, subscribed: false, verified: false, reason: 'network_error' };
+  }
+}
+

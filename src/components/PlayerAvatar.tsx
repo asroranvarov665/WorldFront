@@ -1,9 +1,10 @@
 import { Crown, MicOff } from 'lucide-react';
-import { getAvatarDef, sanitizeAvatarPhoto } from '../game/avatars';
+import { getAvatarDef, getFrameDef, sanitizeAvatarPhoto } from '../game/avatars';
 
 interface PlayerAvatarProps {
   avatarId?: string;
   avatarPhoto?: string;
+  avatarFrame?: string;
   size?: number;
   speaking?: boolean;
   isHost?: boolean;
@@ -16,6 +17,7 @@ interface PlayerAvatarProps {
 export function PlayerAvatar({
   avatarId,
   avatarPhoto,
+  avatarFrame,
   size = 40,
   speaking = false,
   isHost = false,
@@ -26,6 +28,7 @@ export function PlayerAvatar({
 }: PlayerAvatarProps) {
   const safePhoto = sanitizeAvatarPhoto(avatarPhoto);
   const def = getAvatarDef(avatarId);
+  const frame = getFrameDef(avatarFrame);
 
   return (
     <div className={`flex flex-col items-center min-w-0 ${className}`}>
@@ -33,13 +36,17 @@ export function PlayerAvatar({
         className={`relative rounded-full flex items-center justify-center shrink-0 transition-all duration-150 ${
           speaking
             ? 'ring-[3px] ring-emerald-400 shadow-[0_0_12px_rgba(52,211,153,0.9)] scale-105'
-            : 'ring-2'
+            : `ring-[2.5px] ${frame.borderClass}`
         }`}
         style={{
           width: size,
           height: size,
           background: safePhoto ? '#0f172a' : `linear-gradient(135deg, ${def.bgFrom}, ${def.bgTo})`,
-          boxShadow: speaking ? undefined : `0 0 0 2px ${def.ring}66`,
+          boxShadow: speaking
+            ? undefined
+            : frame.glowColor
+              ? `0 0 10px ${frame.glowColor}`
+              : `0 0 0 1px ${def.ring}44`,
         }}
       >
         {safePhoto ? (

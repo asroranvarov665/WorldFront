@@ -10,7 +10,7 @@ interface LeaderboardProps {
 }
 
 export function Leaderboard({ hud, lang, onSelectNation }: LeaderboardProps) {
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 640 : false));
   const t = UI_TEXT[lang];
   const topFour = hud.topRows.filter((r) => r.rank <= 4);
   const leader = topFour[0];
@@ -21,14 +21,14 @@ export function Leaderboard({ hud, lang, onSelectNation }: LeaderboardProps) {
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="fixed top-3 right-3 z-20 hud-panel rounded-xl px-2.5 py-1.5 flex items-center gap-2 hover:bg-white/10 transition-colors cursor-pointer pointer-events-auto"
+        className="fixed top-3 right-2.5 sm:right-3 z-20 hud-panel rounded-xl px-2 sm:px-2.5 py-1.5 flex items-center gap-1.5 hover:bg-white/10 transition-colors cursor-pointer pointer-events-auto"
         title={t.showBoard}
       >
         <Crown className="w-3.5 h-3.5 fill-amber-300 text-amber-300 shrink-0" />
         {leader && (
           <>
-            <FlagBallIcon iso={leader.iso} size={18} />
-            <span className="text-[11px] font-extrabold text-white max-w-[92px] truncate">
+            <FlagBallIcon iso={leader.iso} size={17} />
+            <span className="hidden sm:inline text-[11px] font-extrabold text-white max-w-[92px] truncate">
               {leader.label}
             </span>
             <span className="text-[10px] font-mono font-bold text-amber-200 tabular-nums">
@@ -42,7 +42,7 @@ export function Leaderboard({ hud, lang, onSelectNation }: LeaderboardProps) {
   }
 
   return (
-    <div className="fixed top-3 right-3 z-20 w-[230px] sm:w-[255px] hud-panel rounded-xl overflow-hidden pointer-events-auto animate-pop-in">
+    <div className="fixed top-[52px] sm:top-3 right-2.5 sm:right-3 z-30 w-[230px] sm:w-[255px] hud-panel rounded-xl overflow-hidden pointer-events-auto animate-pop-in">
       {/* Header with collapse toggle */}
       <button
         type="button"

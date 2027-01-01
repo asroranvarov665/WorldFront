@@ -16,10 +16,10 @@ export function NewsFeed({ items, lang }: NewsFeedProps) {
       <button
         type="button"
         onClick={() => setOpen(true)}
-        className="fixed left-3 bottom-[148px] sm:bottom-[138px] z-20 hud-panel rounded-lg px-2 py-1 flex items-center gap-1.5 text-[11px] font-bold text-amber-200 hover:bg-white/10 cursor-pointer pointer-events-auto"
+        className="fixed left-2.5 sm:left-3 bottom-[188px] sm:bottom-[150px] z-20 hud-panel rounded-lg px-2 py-1 flex items-center gap-1.5 text-[10px] font-bold text-amber-200 hover:bg-white/10 cursor-pointer pointer-events-auto"
         title={t.showNews}
       >
-        <MessageSquare className="w-3.5 h-3.5" />
+        <MessageSquare className="w-3 h-3" />
         <span>{t.news}</span>
       </button>
     );
@@ -28,7 +28,7 @@ export function NewsFeed({ items, lang }: NewsFeedProps) {
   if (items.length === 0) return null;
 
   return (
-    <div className="fixed left-3 bottom-[152px] sm:bottom-[140px] z-20 flex flex-col gap-1 max-w-[260px] sm:max-w-[310px] pointer-events-auto">
+    <div className="fixed left-2.5 sm:left-3 bottom-[190px] sm:bottom-[152px] z-15 flex flex-col gap-1 max-w-[205px] sm:max-w-[290px] pointer-events-auto">
       <div className="flex items-center justify-between px-1">
         <span className="text-[9px] font-bold uppercase tracking-wider text-amber-300/80">
           {t.news}

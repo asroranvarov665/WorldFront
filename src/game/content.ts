@@ -170,7 +170,7 @@ export const SCENARIOS: ScenarioPreset[] = [
     label: { uz: '1914 Jahon urushi', en: '1914 Great War' },
     desc: { uz: 'Yevropa va imperiyalar to‘qnashuvi', en: 'Clash of great empires' },
     boostIsos: ['276', '643', '826', '250', '792'],
-    recommendedMode: 'medieval',
+    recommendedMode: 'classic',
     tint: '#f87171',
   },
   {

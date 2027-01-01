@@ -34,6 +34,62 @@ export const CUSTOM_AVATARS: AvatarDef[] = [
 
 export const VALID_AVATAR_IDS = new Set(CUSTOM_AVATARS.map((a) => a.id));
 
+export type AvatarFrameId =
+  | 'default'
+  | 'bronze'
+  | 'gold'
+  | 'diamond'
+  | 'fire'
+  | 'turquoise'
+  | 'emerald'
+  | 'royal';
+
+export interface AvatarFrameDef {
+  id: AvatarFrameId;
+  label: Record<Lang, string>;
+  minWins: number;
+  shopItemId?: string;
+  borderClass: string;
+  glowColor: string;
+}
+
+export const AVATAR_FRAMES: AvatarFrameDef[] = [
+  { id: 'default', label: { uz: 'Standart', en: 'Default' }, minWins: 0, borderClass: 'ring-white/40', glowColor: '' },
+  { id: 'bronze', label: { uz: 'Bronza', en: 'Bronze' }, minWins: 1, borderClass: 'ring-amber-600', glowColor: 'rgba(217,119,6,0.55)' },
+  { id: 'gold', label: { uz: 'Oltin', en: 'Gold' }, minWins: 3, borderClass: 'ring-yellow-300', glowColor: 'rgba(253,224,71,0.75)' },
+  { id: 'diamond', label: { uz: 'Olmos', en: 'Diamond' }, minWins: 6, borderClass: 'ring-cyan-300', glowColor: 'rgba(34,211,238,0.85)' },
+  { id: 'fire', label: { uz: 'Olovli', en: 'Blaze' }, minWins: 10, shopItemId: 'frame_blaze', borderClass: 'ring-orange-400', glowColor: 'rgba(249,115,22,0.9)' },
+  { id: 'turquoise', label: { uz: 'Feruza', en: 'Turquoise' }, minWins: 999, shopItemId: 'frame_turquoise', borderClass: 'ring-teal-300', glowColor: 'rgba(45,212,191,0.95)' },
+  { id: 'emerald', label: { uz: 'Zumrad', en: 'Emerald' }, minWins: 999, shopItemId: 'frame_emerald', borderClass: 'ring-emerald-300', glowColor: 'rgba(52,211,153,0.9)' },
+  { id: 'royal', label: { uz: 'Shohona', en: 'Royal' }, minWins: 999, shopItemId: 'frame_royal', borderClass: 'ring-amber-300', glowColor: 'rgba(192,132,252,0.95)' },
+];
+
+export const VALID_FRAME_IDS = new Set<string>(AVATAR_FRAMES.map((f) => f.id));
+
+export function getFrameDef(id?: string | null): AvatarFrameDef {
+  return AVATAR_FRAMES.find((f) => f.id === id) || AVATAR_FRAMES[0];
+}
+
+export function getLevelInfo(xp = 0, lang: Lang = 'uz') {
+  const safeXp = Math.max(0, Math.floor(xp));
+  const level = Math.floor(safeXp / 250) + 1;
+  const intoLevel = safeXp % 250;
+  const progressPct = Math.min(100, Math.round((intoLevel / 250) * 100));
+  const rankUz =
+    level >= 18 ? 'Imperator' :
+    level >= 13 ? 'Sarkarda' :
+    level >= 9 ? 'General' :
+    level >= 6 ? 'Kapitan' :
+    level >= 3 ? 'Leytenant' : 'Askar';
+  const rankEn =
+    level >= 18 ? 'Emperor' :
+    level >= 13 ? 'Warlord' :
+    level >= 9 ? 'General' :
+    level >= 6 ? 'Captain' :
+    level >= 3 ? 'Lieutenant' : 'Soldier';
+  return { level, intoLevel, nextXp: 250, progressPct, rank: lang === 'uz' ? rankUz : rankEn };
+}
+
 export function getAvatarDef(id?: string | null): AvatarDef {
   return CUSTOM_AVATARS.find((a) => a.id === id) || CUSTOM_AVATARS[0];
 }
